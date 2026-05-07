@@ -1,35 +1,119 @@
+# Show "Account Name Mismatch" in Merged Tooltips
 
-# Plan: UI-Only Stuck-Processing Email Alert (3h+)
+## Goal
 
-Detect cases stuck in `Processing` for ≥3 hours from the **frontend** and fire an email to `help@finnavigatorai.com`. No DB schema changes, no `stale_alert_sent` writes — only an email send.
+Backend now emits `owner_mismatch_alerts.json` inside the result ZIP whenever an account-owner name on a sub-file does not match the resolved owner of its primary. We need to surface this inside the existing **Merged** hover tooltip in three places:
 
-## How it works
+- Analysis Results page (individual summary)
+- Case Preview / Detail page
+- Add or Remove Files page (FileUploader)
 
-1. Add a lightweight hook `useStaleProcessingWatcher` mounted once inside `AppLayout` (so it runs on any authenticated app page).
-2. Hook queries the user's own cases where `status = 'Processing'` and `updated_at < now() - 3h`.
-3. For each stuck case, check a `localStorage` key `stale-alert-sent:<caseId>` — if absent, call an edge function to send the alert, then write the key. This prevents re-sending on every render/refresh (best-effort, per-browser).
-4. Re-check every 15 minutes via `setInterval` + on window focus.
+UI requirement: next to the **eye (preview) icon** of any sub-file row inside the tooltip that appears in the alerts JSON, render small red text **"Account Name Mismatch"**. No other UI changes; no toast, no banner.
 
-## Email sender
+Backward compat: if the JSON is absent, or a primary/sub is not listed in `alerts[].extracted_names`, no red text is shown — current behavior preserved.
 
-Reuse the existing `send-mismatch-alert` pattern (direct fetch to Resend, purple-gradient template, `help@finnavigatorai.com` recipient). Create a tiny new edge function `send-stale-processing-alert` that:
-- Accepts `{ caseId, caseName, hoursStuck, fileCount, processingStarted }` from the authenticated client.
-- Validates JWT (`supabase.auth.getClaims`) — only the case's creator or an admin can trigger.
-- Sends the email via Resend with the same visual language as `check-stale-processing` (purple header, warning box, details box).
+## Data shape recap
 
-No DB writes. No `stale_alert_sent` toggling. No cron. Pure on-demand send when a logged-in user views the app and has a stuck case.
+```json
+{
+  "alerts": [
+    {
+      "primary_file": "ADIL_429902010084243.xlsx",
+      "extracted_names": [
+        { "file": "ADIL_...xlsx", "role": "primary", ... },
+        { "file": "Chawalas_...xlsx", "role": "sub", ... }
+      ]
+    }
+  ]
+}
+```
 
-## Files
+Logic: a sub-file is "mismatched" iff there exists an alert whose `primary_file` matches the parent name AND the sub-file appears in that alert's `extracted_names` with `role: "sub"`. (Subs without a mismatch are simply not listed in `extracted_names`, per spec.)
 
-| File | Change |
-|------|--------|
-| `src/hooks/useStaleProcessingWatcher.ts` | NEW — query stuck cases, dedupe via localStorage, invoke edge function |
-| `src/components/app/AppLayout.tsx` | Mount the hook once |
-| `supabase/functions/send-stale-processing-alert/index.ts` | NEW — JWT-verified Resend sender, mirrors existing email template |
-| `supabase/config.toml` | Register new function with `verify_jwt = true` |
+## Files to change
 
-## Limits & trade-offs
+### 1. New utility — `src/utils/ownerMismatchAlerts.ts`
 
-- Alert fires only when a logged-in user opens the app — won't catch cases of users who never return. Acceptable per request ("UI only").
-- LocalStorage dedupe is per-browser; same user on a new device may resend once. Acceptable.
-- No interaction with the broken DB trigger / `stale_alert_sent` column — fully decoupled from "cases fix 8".
+Tiny pure helpers (case-insensitive base-name compare, consistent with existing merge utils):
+
+```ts
+export type OwnerMismatchAlerts = {
+  alerts: Array<{
+    primary_file: string;
+    extracted_names?: Array<{ file: string; role: "primary" | "sub" }>;
+  }>;
+};
+
+export function isSubMismatched(
+  alerts: OwnerMismatchAlerts | null | undefined,
+  primaryName: string,
+  subName: string,
+): boolean;
+
+export function getMismatchedSubsFor(
+  alerts: OwnerMismatchAlerts | null | undefined,
+  primaryName: string,
+): Set<string>; // lowercased sub names
+```
+
+Plus a JSZip loader:
+
+```ts
+export async function loadOwnerMismatchAlerts(zip: JSZip): Promise<OwnerMismatchAlerts | null>;
+```
+
+Returns `null` if the file is missing or unparseable — never throws.
+
+### 2. `src/pages/app/CaseAnalysisResults.tsx`
+
+- Inside the result-ZIP parser (around line ~700, alongside `timeline_config.json` extraction), load `owner_mismatch_alerts.json` into `parsedData.ownerMismatchAlerts`. Add the field to the parsed-data type (line ~105 area).
+- In the Merged tooltip render (around line 1987–2010), for each sub `<li>`, compute `mismatched = isSubMismatched(alerts, parentFileName, sub)` and render after the eye `Button`:
+  ```tsx
+  {mismatched && (
+    <span className="text-[10px] text-destructive font-medium ml-1 flex-shrink-0">
+      Account Name Mismatch
+    </span>
+  )}
+  ```
+
+### 3. `src/pages/app/CaseDetail.tsx`
+
+This page does not currently parse the result ZIP. Add a lightweight fetch (only when a result is available) using the existing `useSecureDownload().fetchFileForParsing` hook to pull just `owner_mismatch_alerts.json`:
+
+- New state `const [ownerAlerts, setOwnerAlerts] = useState<OwnerMismatchAlerts | null>(null);`
+- New effect that runs once when `hasResults` becomes true: fetch the result ZIP, `loadAsync`, then `loadOwnerMismatchAlerts(zip)`. Cache result; ignore failures silently.
+- In the Merged tooltip (lines 510–537), inside each sub `<li>` after the existing preview `Button`, render the same red `Account Name Mismatch` span when `isSubMismatched(ownerAlerts, file.file_name, sub)` is true.
+
+### 4. `src/components/app/FileUploader.tsx` + `src/pages/app/CaseUpload.tsx`
+
+The uploader has no direct ZIP access. Pass alerts in as a prop:
+
+- Add to `FileUploaderProps`:
+  ```ts
+  ownerMismatchAlerts?: OwnerMismatchAlerts | null;
+  ```
+- In the parent-row Merged tooltip (lines 525–537), inject the red span beside each sub name (no eye icon exists in this tooltip — render it inline at the end of the line):
+  ```tsx
+  <span className="break-all flex-1">{sub}</span>
+  {isSubMismatched(ownerMismatchAlerts, file.name, sub) && (
+    <span className="text-[10px] text-destructive font-medium flex-shrink-0">
+      Account Name Mismatch
+    </span>
+  )}
+  ```
+- In `CaseUpload.tsx → loadPreExistingFiles` (around line 394, where `merge_config.json` is read from the same `zipData`), also call `loadOwnerMismatchAlerts(zipData)` and store on a new `const [ownerMismatchAlerts, setOwnerMismatchAlerts] = useState(...)`. Pass it through to `<FileUploader ownerMismatchAlerts={...} />` (line 1016).
+
+### 5. i18n (optional)
+
+Add `caseDetail.accountNameMismatch: "Account Name Mismatch"` to `en.json` / `hi.json` and use `t(...)` for the three render sites. Hindi translation: `"खाता नाम बेमेल"`.
+
+## Out of scope
+
+- Persisting `owner_mismatch_alerts.json` across reruns. Backend will emit it fresh on every run, so a rerun without mismatches will simply not include the file → tooltip cleanly shows no red text. No DB column, no FE fallback persistence needed.
+- Forwarding the alerts JSON into the rerun ZIP (backend regenerates it).
+- Any UI outside the existing Merged hover tooltip (no banners, no badges on parent rows).
+- Backend changes.
+
+## Backward compatibility
+
+If the result ZIP lacks `owner_mismatch_alerts.json` (older cases, or new cases with no mismatches), all three helpers short-circuit to `false` / empty set → identical to current UI.

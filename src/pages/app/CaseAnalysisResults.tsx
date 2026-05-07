@@ -30,6 +30,7 @@ import {
   BarChart3,
   Settings2,
   GitBranch,
+  CalendarRange,
 } from "lucide-react";
 import DocumentHead from "@/components/common/DocumentHead";
 import ImageLightbox from "@/components/app/ImageLightbox";
@@ -38,6 +39,19 @@ import POIModal from "@/components/app/POIModal";
 import FileSankeyModal from "@/components/app/FileSankeyModal";
 import ExcelViewer from "@/components/app/ExcelViewer";
 import SummaryTableViewer from "@/components/app/SummaryTableViewer";
+import { getSubFileNames, getSubFilesFor } from "@/utils/mergeConfig";
+import {
+  loadOwnerMismatchAlerts,
+  isSubMismatched,
+  type OwnerMismatchAlerts,
+} from "@/utils/ownerMismatchAlerts";
+import DateRangePicker from "@/components/app/DateRangePicker";
+import {
+  formatRangeShort,
+  isValidRange,
+  type TimelineRange,
+} from "@/utils/timelineConfig";
+import { listPreviousRawEntries } from "@/utils/rawFiles";
 import LazySummaryTableViewer from "@/components/app/LazySummaryTableViewer";
 import FilePreviewModal from "@/components/app/FilePreviewModal";
 import FundTrailViewer from "@/components/app/FundTrailViewer";
@@ -99,6 +113,11 @@ interface ParsedAnalysisData {
   poiDataMap: Map<string, CellData[][]>; // Cache for POI data (lazy loaded)
   reportData?: ReportData | null; // report_data.json from backend
   fundTracesData?: BatchTraceResponse | null; // fund_traces.json batch traces
+  // Previous timeline_config.json from the result ZIP (source of truth).
+  previousMaster?: TimelineRange | null;
+  previousPerFile?: Record<string, TimelineRange>;
+  previousTimelineConfigText?: string | null;
+  ownerMismatchAlerts?: OwnerMismatchAlerts | null;
 }
 
 export default function CaseAnalysisResults() {
@@ -186,6 +205,12 @@ export default function CaseAnalysisResults() {
     if (Object.keys(groupingOverrides.cross_file).length > 0) return true;
     return Object.values(groupingOverrides.individual).some((f) => Object.keys(f).length > 0);
   }, [groupingOverrides]);
+
+  // Timeline state for re-analysis
+  const [resultsMasterTimeline, setResultsMasterTimeline] = useState<TimelineRange | null>(null);
+  // Whether we've already seeded the picker from the previous timeline_config.json
+  // for the current analysis-data load. Reset whenever a new ZIP arrives.
+  const [timelineSeededFor, setTimelineSeededFor] = useState<string | null>(null);
 
   // Apply Changes dialog state
   const [applyChangesOpen, setApplyChangesOpen] = useState(false);
@@ -319,6 +344,29 @@ export default function CaseAnalysisResults() {
 
   const loading = caseLoading || analysisLoading || resultStatusLoading;
 
+  // Seed the timeline picker once per analysis-data load from the previous
+  // timeline_config.json (source of truth lives in the result ZIP).
+  useEffect(() => {
+    if (!analysisData) return;
+    const seedKey = `${id}|${case_?.updated_at ?? ""}`;
+    if (timelineSeededFor === seedKey) return;
+    if (analysisData.previousMaster && isValidRange(analysisData.previousMaster)) {
+      setResultsMasterTimeline(analysisData.previousMaster);
+    } else {
+      setResultsMasterTimeline(null);
+    }
+    setTimelineSeededFor(seedKey);
+  }, [analysisData, id, case_?.updated_at, timelineSeededFor]);
+
+  // True when the user-picked master differs from the previously persisted master.
+  const hasTimelineChanges = useMemo(() => {
+    const prev = analysisData?.previousMaster ?? null;
+    const curr = isValidRange(resultsMasterTimeline) ? resultsMasterTimeline : null;
+    if (!prev && !curr) return false;
+    if (!prev || !curr) return true;
+    return prev.start_date !== curr.start_date || prev.end_date !== curr.end_date;
+  }, [resultsMasterTimeline, analysisData?.previousMaster]);
+
   // Compute beneficiary breakdown for KPI tooltip (Credit Only / Debit Only / Both)
   const beneficiaryBreakdown = useMemo(() => {
     const excelData = analysisData?.beneficiariesExcelData;
@@ -371,7 +419,7 @@ export default function CaseAnalysisResults() {
 
     setIsApplyingChanges(true);
     try {
-      // 1. Build grouping_logic.json (versioned format)
+      // 1. Build grouping_logic.json (versioned format) — only if grouping changes exist
       let existingVersions: any[] = [];
 
       // Load existing versions from ZIP (if any)
@@ -429,19 +477,60 @@ export default function CaseAnalysisResults() {
         versions: [...existingVersions, newVersion],
       };
 
-      // 2. Extract raw_transactions_*.xlsx and build new ZIP
+      // 2. Extract previous raw transactions (preferring the *_overall_* variant)
+      //    and assemble the re-analysis ZIP.
       const newZip = new JSZip();
-      const rawFiles = Object.keys(analysisData.zipData.files).filter(
-        (n) => n.startsWith("raw_transactions_") && n.endsWith(".xlsx"),
-      );
-      for (const rawFile of rawFiles) {
-        const file = analysisData.zipData.file(rawFile);
+      const rawEntries = listPreviousRawEntries(analysisData.zipData);
+      for (const { zipFileName, displayName } of rawEntries) {
+        const file = analysisData.zipData.file(zipFileName);
         if (file) {
           const content = await file.async("arraybuffer");
-          newZip.file(rawFile.replace("raw_transactions_", ""), content);
+          newZip.file(displayName, content);
         }
       }
-      newZip.file("grouping_logic.json", JSON.stringify(overridesPayload, null, 2));
+      if (hasGroupingChanges) {
+        newZip.file("grouping_logic.json", JSON.stringify(overridesPayload, null, 2));
+      } else if (existingVersions.length > 0) {
+        // Preserve previous grouping history even when the user only changes
+        // other settings (e.g. timeline). Backend should always receive the
+        // latest known grouping_logic.json on every rerun.
+        newZip.file(
+          "grouping_logic.json",
+          JSON.stringify({ versions: existingVersions }, null, 2),
+        );
+      }
+
+      // Always forward merge_config.json verbatim if it existed in the previous
+      // result ZIP, so merged-file relationships survive every rerun.
+      // Fallback: if the previous result ZIP did not contain it (some backend
+      // runs strip it), use cases.merge_config from the DB so the backend
+      // always receives the latest merge hierarchy.
+      const prevMergeFile = analysisData.zipData.file("merge_config.json");
+      if (prevMergeFile) {
+        const mergeBytes = await prevMergeFile.async("arraybuffer");
+        newZip.file("merge_config.json", mergeBytes);
+      } else {
+        const dbMergeConfig = (case_ as any)?.merge_config;
+        if (dbMergeConfig && Array.isArray(dbMergeConfig.merges) && dbMergeConfig.merges.length > 0) {
+          newZip.file("merge_config.json", JSON.stringify(dbMergeConfig, null, 2));
+          console.log("📋 Forwarding merge_config from cases.merge_config (DB fallback)");
+        }
+      }
+
+      // Always include the latest timeline_config.json:
+      // - If the user changed the master, send the new one (preserving any
+      //   previous per_file overrides from the prior config).
+      // - Otherwise, re-emit the previous config verbatim (if it existed).
+      // - If neither current nor previous exists, skip (backward compat).
+      if (hasTimelineChanges) {
+        const timelinePayload = {
+          master: isValidRange(resultsMasterTimeline) ? resultsMasterTimeline : null,
+          per_file: analysisData.previousPerFile ?? {},
+        };
+        newZip.file("timeline_config.json", JSON.stringify(timelinePayload, null, 2));
+      } else if (analysisData.previousTimelineConfigText) {
+        newZip.file("timeline_config.json", analysisData.previousTimelineConfigText);
+      }
 
       const zipBlob = await newZip.generateAsync({ type: "blob" });
       const zipFile = new File([zipBlob], "reanalysis.zip", { type: "application/zip" });
@@ -458,11 +547,12 @@ export default function CaseAnalysisResults() {
         mode: "parse-statements",
         task: "parse-statements",
         stage: "grouping_reanalysis",
-        file_count: rawFiles.length,
+        file_count: rawEntries.length,
       });
 
       // 6. Clear state and navigate
       setGroupingOverrides({ cross_file: {}, individual: {} });
+      setResultsMasterTimeline(null);
       setApplyChangesOpen(false);
       queryClient.removeQueries({ queryKey: ["case-results", id] });
       queryClient.removeQueries({ predicate: (q) => q.queryKey[0] === "analysis-data" && q.queryKey[1] === id });
@@ -615,7 +705,47 @@ export default function CaseAnalysisResults() {
         summaryDataMap: new Map(),
         rawDataMap: new Map(), // Initialize empty - will be lazily populated
         poiDataMap: new Map(), // Initialize empty - will be lazily populated
+        previousMaster: null,
+        previousPerFile: {},
+        previousTimelineConfigText: null,
+        ownerMismatchAlerts: null,
       };
+
+      // Load owner_mismatch_alerts.json (account-name mismatches per primary).
+      parsedData.ownerMismatchAlerts = await loadOwnerMismatchAlerts(zipData);
+      if (parsedData.ownerMismatchAlerts) {
+        console.log(
+          "[Analysis] ✓ Loaded owner_mismatch_alerts.json with",
+          parsedData.ownerMismatchAlerts.alerts?.length ?? 0,
+          "alert(s)"
+        );
+      }
+
+      // Extract previous timeline_config.json (source of truth for prior master).
+      const prevTimelineFile = zipData.file("timeline_config.json");
+      if (prevTimelineFile) {
+        try {
+          const txt = await prevTimelineFile.async("text");
+          parsedData.previousTimelineConfigText = txt;
+          const parsed = JSON.parse(txt) as {
+            master?: TimelineRange | null;
+            per_file?: Record<string, TimelineRange>;
+          };
+          if (parsed && isValidRange(parsed.master)) {
+            parsedData.previousMaster = parsed.master as TimelineRange;
+          }
+          if (parsed && parsed.per_file) {
+            const seeded: Record<string, TimelineRange> = {};
+            for (const [k, v] of Object.entries(parsed.per_file)) {
+              if (isValidRange(v)) seeded[k] = v;
+            }
+            parsedData.previousPerFile = seeded;
+          }
+          console.log("[Analysis] ✓ Loaded previous timeline_config.json");
+        } catch (e) {
+          console.warn("[Analysis] Failed to parse timeline_config.json:", e);
+        }
+      }
 
       // Process fund_trail_main.html first (highest priority)
       const fundTrailFile = zipData.file("fund_trail_main.html");
@@ -1219,6 +1349,55 @@ export default function CaseAnalysisResults() {
     );
   }
 
+  // ── Merge config: hide sub-files from summary list, show "Merged" tag on primaries ──
+  const mergeConfig = (case_ as any)?.merge_config ?? null;
+  const subFileNamesLower = getSubFileNames(mergeConfig);
+  const visibleFileSummaries = analysisData.fileSummaries.filter(
+    (s) => !subFileNamesLower.has(s.originalFile.toLowerCase()),
+  );
+
+  // Open a preview for any case file by name (used by both primary file Eye and merged sub-file Eyes)
+  const previewCaseFileByName = async (fileName: string) => {
+    const file = files.find(
+      (f) =>
+        f.file_name === fileName ||
+        f.file_name.replace(/\s+/g, "_") === fileName ||
+        fileName.replace(/\s+/g, "_") === f.file_name ||
+        f.file_name.toLowerCase() === fileName.toLowerCase(),
+    );
+    if (!file) {
+      toast({
+        title: "Preview not available",
+        description: "Source file not found in case files",
+        variant: "destructive",
+      });
+      return;
+    }
+    try {
+      const {
+        data: { user: u },
+        error: authError,
+      } = await supabase.auth.getUser();
+      if (authError || !u) throw new Error("Authentication required");
+      const filePath = `${u.id}/${id}/${file.file_name}`;
+      const { data: signedData, error } = await supabase.storage
+        .from("case-files")
+        .createSignedUrl(filePath, 3600);
+      if (signedData?.signedUrl) {
+        setPreviewFile({ name: file.file_name, url: signedData.signedUrl });
+      } else {
+        throw new Error(error?.message || "Failed to generate signed URL");
+      }
+    } catch (e) {
+      console.error("Preview error:", e);
+      toast({
+        title: "Preview not available",
+        description: "Could not load file",
+        variant: "destructive",
+      });
+    }
+  };
+
   return (
     <>
       <DocumentHead title={`Analysis Results - ${case_.name} - FinNavigator`} />
@@ -1258,7 +1437,41 @@ export default function CaseAnalysisResults() {
             <p className="text-base md:text-lg text-muted-foreground">{case_.name}</p>
           </div>
           <div className="flex gap-2 w-full sm:w-auto">
-            {hasGroupingChanges && (
+            <TooltipProvider delayDuration={200}>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="w-full sm:w-auto">
+                    <DateRangePicker
+                      value={resultsMasterTimeline}
+                      align="end"
+                      onSave={setResultsMasterTimeline}
+                      trigger={
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="default"
+                          className={cn(
+                            "gap-2 w-full sm:w-auto",
+                            isValidRange(resultsMasterTimeline) && "border-primary text-primary hover:text-primary",
+                          )}
+                        >
+                          <CalendarRange className="h-4 w-4" />
+                          <span className="truncate">
+                            {isValidRange(resultsMasterTimeline)
+                              ? formatRangeShort(resultsMasterTimeline)
+                              : t("timeline.selectTimeline")}
+                          </span>
+                        </Button>
+                      }
+                    />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" className="max-w-[260px]">
+                  <p>{t("timeline.tooltip")}</p>
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+            {(hasGroupingChanges || hasTimelineChanges) && (
               <Button
                 onClick={() => setApplyChangesOpen(true)}
                 size="default"
@@ -1266,7 +1479,7 @@ export default function CaseAnalysisResults() {
                 className="gap-2 w-full sm:w-auto border-primary text-primary hover:bg-primary/10"
               >
                 <Settings2 className="h-4 w-4" />
-                Apply Changes
+                {t("timeline.applyChanges")}
               </Button>
             )}
             <DropdownMenu>
@@ -1366,7 +1579,7 @@ export default function CaseAnalysisResults() {
               <TrendingUp className="h-4 w-4 text-green-500" />
             </CardHeader>
             <CardContent>
-              <div className="text-2xl font-bold">{analysisData.fileSummaries.length}</div>
+              <div className="text-2xl font-bold">{visibleFileSummaries.length}</div>
               <p className="text-xs text-muted-foreground">{t("analysisResults.originalFilesProcessed")}</p>
             </CardContent>
           </Card>
@@ -1685,7 +1898,7 @@ export default function CaseAnalysisResults() {
         )}
 
         {/* File Analysis Summary */}
-        {analysisData.fileSummaries.length > 0 && (
+        {visibleFileSummaries.length > 0 && (
           <Card className="shadow-lg">
             <CardHeader className="bg-gradient-to-r from-green-50 to-emerald-50 dark:from-green-950/50 dark:to-emerald-950/50 rounded-t-lg">
               <CardTitle className="text-xl flex items-center gap-2">
@@ -1696,7 +1909,10 @@ export default function CaseAnalysisResults() {
             </CardHeader>
             <CardContent className="p-6">
               <div className="space-y-4">
-                {analysisData.fileSummaries.map((summary, index) => (
+                {visibleFileSummaries.map((summary, index) => {
+                  const mergedSubs = getSubFilesFor(mergeConfig, summary.originalFile);
+                  const isMerged = mergedSubs.length > 0;
+                  return (
                   <Collapsible
                     key={index}
                     open={expandedSummaries.has(index)}
@@ -1776,6 +1992,51 @@ export default function CaseAnalysisResults() {
                           >
                             <Eye className="h-3.5 w-3.5" />
                           </Button>
+                          {isMerged && (
+                            <TooltipProvider delayDuration={150}>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span className="text-xs text-muted-foreground cursor-help hover:underline ml-1 flex-shrink-0">
+                                    Merged
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="top" align="start" className="max-w-sm p-2">
+                                  <p className="text-xs font-medium mb-1.5">Merged files:</p>
+                                  <ul className="space-y-1">
+                                    {mergedSubs.map((sub, idx) => (
+                                      <li key={sub} className="flex items-center gap-2 text-xs">
+                                        <span className="font-mono text-muted-foreground w-5 text-right flex-shrink-0">
+                                          {idx + 1}.
+                                        </span>
+                                        <span className="break-all flex-1 font-mono">{sub}</span>
+                                        <Button
+                                          variant="ghost"
+                                          size="icon"
+                                          className="h-5 w-5 flex-shrink-0"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            previewCaseFileByName(sub);
+                                          }}
+                                          title="Preview original file"
+                                        >
+                                          <Eye className="h-3 w-3" />
+                                        </Button>
+                                        {isSubMismatched(
+                                          analysisData?.ownerMismatchAlerts ?? null,
+                                          summary.originalFile,
+                                          sub,
+                                        ) && (
+                                          <span className="text-[10px] text-destructive font-medium ml-1 flex-shrink-0">
+                                            Account Name Mismatch
+                                          </span>
+                                        )}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
+                          )}
                         </h4>
                         {summary.summaryFile && (
                           <CollapsibleTrigger asChild>
@@ -1909,7 +2170,8 @@ export default function CaseAnalysisResults() {
                       </CollapsibleContent>
                     )}
                   </Collapsible>
-                ))}
+                  );
+                })}
               </div>
             </CardContent>
           </Card>
@@ -2018,6 +2280,10 @@ export default function CaseAnalysisResults() {
         onRemoveChange={handleRemoveChange}
         onApply={handleApplyChanges}
         isApplying={isApplyingChanges}
+        timelineSummary={{
+          master: isValidRange(resultsMasterTimeline) ? formatRangeShort(resultsMasterTimeline) : null,
+          perFile: [],
+        }}
       />
 
       {/* PDF Report Preview Modal */}

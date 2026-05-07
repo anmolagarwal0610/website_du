@@ -27,12 +27,21 @@ import { toast } from "@/hooks/use-toast";
 import { useSubscription } from "@/hooks/useSubscription";
 import { useMaintenanceMode } from "@/hooks/useMaintenanceMode";
 import { useSecureDownload } from "@/hooks/useSecureDownload";
-import { ArrowLeft, Info, AlertCircle, Zap, Wrench, CheckCircle2, Save, AlertTriangle, Loader2 } from "lucide-react";
+import { ArrowLeft, Info, AlertCircle, Zap, Wrench, CheckCircle2, Save, AlertTriangle, Loader2, CalendarRange, CalendarClock } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { RequiredHeader } from "@/utils/headerKeywords";
 import JSZip from "jszip";
 import { countFilePages } from "@/utils/pageCounter";
-import { sanitizeFilename } from "@/lib/utils";
+import { cn, sanitizeFilename } from "@/lib/utils";
+import DateRangePicker from "@/components/app/DateRangePicker";
+import {
+  buildTimelineConfigFile,
+  formatRangeShort,
+  isValidRange,
+  type TimelineRange,
+} from "@/utils/timelineConfig";
+import { listPreviousRawEntries } from "@/utils/rawFiles";
+import { loadOwnerMismatchAlerts } from "@/utils/ownerMismatchAlerts";
 
 interface FileItem {
   name: string;
@@ -53,6 +62,7 @@ interface FileItem {
   headerRowIndex?: number;
   accountHolderName?: string;
   dummyColumns?: { balance?: { header: string; defaultValue: string }; date?: { header: string; defaultValue: string } };
+  mergeParentName?: string;
 }
 
 export default function CaseUpload() {
@@ -71,12 +81,71 @@ export default function CaseUpload() {
   const [useHitl, setUseHitl] = useState(false);
   const [originalPreExistingFiles, setOriginalPreExistingFiles] = useState<string[]>([]);
   const [originalDbFiles, setOriginalDbFiles] = useState<string[]>([]);
+  // Snapshot of merge relationships present at load time (pre-existing files only),
+  // used to detect whether the user explicitly unmerged anything in this session.
+  const [originalMergeMap, setOriginalMergeMap] = useState<Record<string, string>>({});
   const [existingGroupingLogic, setExistingGroupingLogic] = useState<string | null>(null);
+  // Raw `timeline_config.json` text from the previous result ZIP, kept verbatim
+  // so we can re-emit it when the user makes no timeline changes.
+  const [existingTimelineConfig, setExistingTimelineConfig] = useState<string | null>(null);
   const [mapDialogFile, setMapDialogFile] = useState<FileItem | null>(null);
+  const [ownerMismatchAlerts, setOwnerMismatchAlerts] = useState<
+    import("@/utils/ownerMismatchAlerts").OwnerMismatchAlerts | null
+  >(null);
   const workerRef = useRef<Worker | null>(null);
   const { hasAccess, pagesRemaining, loading: subLoading } = useSubscription();
   const { isMaintenanceMode, message: maintenanceMessage } = useMaintenanceMode();
   const { fetchFileForParsing } = useSecureDownload();
+
+  // Timeline state
+  const [masterTimeline, setMasterTimeline] = useState<TimelineRange | null>(null);
+  // Keyed by sanitized filename (matches what is sent to the backend)
+  const [perFileTimeline, setPerFileTimeline] = useState<Record<string, TimelineRange>>({});
+
+  // Reconcile per-file timeline entries when the master changes — drop any
+  // entry that now falls outside the master range.
+  useEffect(() => {
+    if (!isValidRange(masterTimeline)) return;
+    const masterStart = masterTimeline.start_date;
+    const masterEnd = masterTimeline.end_date;
+    let cleared: string[] = [];
+    setPerFileTimeline((prev) => {
+      const next: Record<string, TimelineRange> = {};
+      for (const [key, range] of Object.entries(prev)) {
+        if (range.start_date >= masterStart && range.end_date <= masterEnd) {
+          next[key] = range;
+        } else {
+          cleared.push(key);
+        }
+      }
+      return cleared.length > 0 ? next : prev;
+    });
+    if (cleared.length > 0) {
+      for (const file of cleared) {
+        toast({ title: t("timeline.outsideMasterCleared", { file }) });
+      }
+    }
+  }, [masterTimeline, t]);
+
+  // Drop per-file timeline entries for files that were merged into a parent
+  // (sub-files inherit the parent's processing window).
+  useEffect(() => {
+    setPerFileTimeline((prev) => {
+      const subKeys = new Set(
+        files.filter((f) => f.mergeParentName).map((f) => sanitizeFilename(f.name)),
+      );
+      let changed = false;
+      const next: Record<string, TimelineRange> = {};
+      for (const [key, range] of Object.entries(prev)) {
+        if (subKeys.has(key)) {
+          changed = true;
+          continue;
+        }
+        next[key] = range;
+      }
+      return changed ? next : prev;
+    });
+  }, [files]);
 
   // Check if this is "add files" mode
   const isAddFilesMode = searchParams.get("addFiles") === "true";
@@ -306,33 +375,121 @@ export default function CaseUpload() {
       const zip = new JSZip();
       const zipData = await zip.loadAsync(arrayBuffer);
 
-      // Find all raw_transactions_*.xlsx files
-      const rawFiles = Object.keys(zipData.files).filter(
-        (name) => name.startsWith("raw_transactions_") && name.endsWith(".xlsx"),
-      );
-
+      // Prefer raw_transactions_overall_*.xlsx; fall back to raw_transactions_*.xlsx.
+      const rawEntries = listPreviousRawEntries(zipData);
       const preExistingFiles: FileItem[] = [];
+      for (const { zipFileName, displayName } of rawEntries) {
+        const file = zipData.file(zipFileName);
+        if (!file) continue;
+        const content = await file.async("blob");
+        const fileObj = new File([content], displayName, {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        });
+        preExistingFiles.push({
+          name: displayName,
+          size: content.size,
+          file: fileObj,
+          pageCount: 0, // Pre-existing files don't count toward page usage
+          isCountingPages: false,
+          isPreExisting: true,
+        });
+      }
 
-      for (const fileName of rawFiles) {
-        const file = zipData.file(fileName);
-        if (file) {
-          const content = await file.async("blob");
-          // Remove "raw_transactions_" prefix for display name
-          const displayName = fileName.replace("raw_transactions_", "");
+      // Reconstruct merge hierarchy from merge_config.json (read-only display).
+      // Source priority:
+      //   1. merge_config.json inside the result ZIP (latest, if backend echoed it)
+      //   2. cases.merge_config column on the DB row (FE-persisted source of truth)
+      let mergeJson: { merges?: Array<{ primary: string; sub_files: string[] }> } | null = null;
+      const mergeFile = zipData.file("merge_config.json");
+      if (mergeFile) {
+        try {
+          mergeJson = JSON.parse(await mergeFile.async("text"));
+          console.log("📋 Loaded merge_config from result ZIP");
+        } catch (e) {
+          console.warn("Failed to parse merge_config.json from ZIP:", e);
+        }
+      }
+      if (!mergeJson?.merges?.length) {
+        // Fall back to the FE-persisted DB value so merges survive backends that
+        // don't echo merge_config.json back into result ZIPs.
+        try {
+          const { data: caseRow } = await supabase
+            .from("cases")
+            .select("merge_config")
+            .eq("id", caseId)
+            .single();
+          const fromDb = (caseRow as any)?.merge_config;
+          if (fromDb && Array.isArray(fromDb.merges) && fromDb.merges.length) {
+            mergeJson = fromDb;
+            console.log("📋 Loaded merge_config from cases.merge_config (DB fallback)");
+          }
+        } catch (e) {
+          console.warn("Failed to read cases.merge_config:", e);
+        }
+      }
+      // Load owner_mismatch_alerts.json from the same result ZIP so the Add
+      // Files page can surface "Account Name Mismatch" inside the Merged
+      // tooltip. Silent on failure.
+      try {
+        const alerts = await loadOwnerMismatchAlerts(zipData);
+        setOwnerMismatchAlerts(alerts);
+        if (alerts) {
+          console.log(
+            "📋 Loaded owner_mismatch_alerts.json with",
+            alerts.alerts?.length ?? 0,
+            "alert(s)"
+          );
+        }
+      } catch (e) {
+        console.warn("Failed to load owner_mismatch_alerts.json:", e);
+      }
+      const originalMerges: Record<string, string> = {};
+      if (mergeJson?.merges?.length) {
+        const subToPrimary = new Map<string, string>();
+        for (const m of mergeJson.merges) {
+          const primarySan = sanitizeFilename(m.primary);
+          for (const sub of m.sub_files || []) {
+            subToPrimary.set(sanitizeFilename(sub), primarySan);
+          }
+        }
+        const sanToDisplay = new Map<string, string>();
+        for (const f of preExistingFiles) sanToDisplay.set(sanitizeFilename(f.name), f.name);
+        for (const f of preExistingFiles) {
+          const sanitized = sanitizeFilename(f.name);
+          const parentSan = subToPrimary.get(sanitized);
+          if (parentSan && sanToDisplay.has(parentSan)) {
+            const parentDisplay = sanToDisplay.get(parentSan)!;
+            f.mergeParentName = parentDisplay;
+            originalMerges[f.name] = parentDisplay;
+          }
+        }
+        console.log(`📋 Reconstructed merges (${mergeJson.merges.length} primary)`);
+      }
+      setOriginalMergeMap(originalMerges);
 
-          // Create a File object from the blob
-          const fileObj = new File([content], displayName, {
-            type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          });
-
-          preExistingFiles.push({
-            name: displayName,
-            size: content.size,
-            file: fileObj,
-            pageCount: 0, // Pre-existing files don't count toward page usage
-            isCountingPages: false,
-            isPreExisting: true,
-          });
+      // Read previous timeline_config.json from result ZIP and seed state.
+      const timelineFile = zipData.file("timeline_config.json");
+      if (timelineFile) {
+        try {
+          const txt = await timelineFile.async("text");
+          setExistingTimelineConfig(txt);
+          const parsed = JSON.parse(txt) as {
+            master?: TimelineRange | null;
+            per_file?: Record<string, TimelineRange>;
+          };
+          if (parsed && isValidRange(parsed.master)) {
+            setMasterTimeline(parsed.master as TimelineRange);
+          }
+          if (parsed && parsed.per_file) {
+            const seeded: Record<string, TimelineRange> = {};
+            for (const [k, v] of Object.entries(parsed.per_file)) {
+              if (isValidRange(v)) seeded[k] = v;
+            }
+            if (Object.keys(seeded).length > 0) setPerFileTimeline(seeded);
+          }
+          console.log("📋 Loaded previous timeline_config.json from result ZIP");
+        } catch (e) {
+          console.warn("Failed to parse previous timeline_config.json:", e);
         }
       }
 
@@ -435,6 +592,97 @@ export default function CaseUpload() {
         const mappingFile = new File([mappingBlob], 'header_mapping.json', { type: 'application/json' });
         configFiles.push(mappingFile);
         console.log(`📋 Including header_mapping.json with ${mappedFiles.length} file(s)`);
+      }
+
+      // Build merges.json from user-defined merge hierarchy
+      const primaryToSubs = new Map<string, string[]>();
+      for (const f of files) {
+        if (f.mergeParentName) {
+          const primary = sanitizeFilename(f.mergeParentName);
+          const sub = sanitizeFilename(f.name);
+          if (!primaryToSubs.has(primary)) primaryToSubs.set(primary, []);
+          primaryToSubs.get(primary)!.push(sub);
+        }
+      }
+      // Build merge config (also persisted to cases.merge_config below)
+      const mergeConfigJson = primaryToSubs.size > 0
+        ? {
+            merges: Array.from(primaryToSubs.entries()).map(([primary, sub_files]) => ({
+              primary,
+              sub_files,
+            })),
+          }
+        : null;
+      if (primaryToSubs.size > 0) {
+        const mergesBlob = new Blob([JSON.stringify(mergeConfigJson, null, 2)], { type: 'application/json' });
+        const mergesFile = new File([mergesBlob], 'merge_config.json', { type: 'application/json' });
+        configFiles.push(mergesFile);
+        console.log(`📋 Including merge_config.json with ${primaryToSubs.size} primary file(s)`);
+      }
+
+      // Build timeline_config.json from master + per-file selections.
+      // Per-file entries are filtered to currently uploaded files (sanitized names).
+      {
+        const sanitizedNames = new Set(files.map((f) => sanitizeFilename(f.name)));
+        const perFileEntries = Object.entries(perFileTimeline).filter(
+          ([name, range]) => sanitizedNames.has(name) && isValidRange(range),
+        );
+        const timelineFile = buildTimelineConfigFile({
+          master: isValidRange(masterTimeline) ? masterTimeline : null,
+          per_file: Object.fromEntries(perFileEntries),
+        });
+        if (timelineFile) {
+          configFiles.push(timelineFile);
+          console.log(
+            `📋 Including timeline_config.json (master=${
+              isValidRange(masterTimeline) ? "set" : "none"
+            }, per_file=${perFileEntries.length})`,
+          );
+        } else if (isAddFilesMode && existingTimelineConfig) {
+          // No new selections — re-emit the previous timeline_config.json verbatim
+          // so the backend always receives the latest known config.
+          const blob = new Blob([existingTimelineConfig], { type: "application/json" });
+          const file = new File([blob], "timeline_config.json", { type: "application/json" });
+          configFiles.push(file);
+          console.log("📋 Re-emitting previous timeline_config.json (no user changes)");
+        }
+      }
+
+      // Persist merge hierarchy to the case row so view pages can render it.
+      // Important: do NOT silently wipe an existing merge_config when in Add
+      // Files mode and the result ZIP didn't contain merge_config.json (so we
+      // had nothing to reconstruct). We only overwrite if (a) we are creating
+      // new merges, or (b) the user explicitly unmerged a previously-merged
+      // file in this session.
+      try {
+        const userExplicitlyUnmerged =
+          isAddFilesMode &&
+          Object.entries(originalMergeMap).some(([subName, parentName]) => {
+            const stillPresent = files.find((f) => f.name === subName);
+            // If the file is still listed but no longer points at its parent,
+            // the user has unmerged it. (If the file was removed entirely,
+            // we treat that as user intent too.)
+            if (!stillPresent) return true;
+            return stillPresent.mergeParentName !== parentName;
+          });
+
+        const shouldUpdate =
+          primaryToSubs.size > 0 ||
+          !isAddFilesMode ||
+          userExplicitlyUnmerged ||
+          !(case_ as any)?.merge_config;
+
+        if (shouldUpdate) {
+          const { error: mcErr } = await supabase
+            .from("cases")
+            .update({ merge_config: mergeConfigJson as any })
+            .eq("id", case_.id);
+          if (mcErr) console.error("Failed to persist merge_config:", mcErr);
+        } else {
+          console.log("📋 Preserving existing cases.merge_config (no user changes detected)");
+        }
+      } catch (e) {
+        console.error("merge_config persistence error:", e);
       }
 
       // Extract passwords for protected files
@@ -788,6 +1036,101 @@ export default function CaseUpload() {
             <FileUploader
               files={files}
               onFilesChange={setFiles}
+              lockedFileNames={
+                isAddFilesMode
+                  ? new Set(files.filter((f) => f.isPreExisting).map((f) => f.name))
+                  : undefined
+              }
+              ownerMismatchAlerts={ownerMismatchAlerts}
+              renderListHeaderActions={() => (
+                <TooltipProvider delayDuration={200}>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span>
+                        <DateRangePicker
+                          value={masterTimeline}
+                          align="end"
+                          onSave={setMasterTimeline}
+                          trigger={
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className={cn(
+                                "gap-2",
+                                isValidRange(masterTimeline) &&
+                                  "border-primary text-primary hover:text-primary",
+                              )}
+                            >
+                              <CalendarRange className="h-4 w-4" />
+                              {isValidRange(masterTimeline)
+                                ? formatRangeShort(masterTimeline)
+                                : t("timeline.selectTimeline")}
+                            </Button>
+                          }
+                        />
+                      </span>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" className="max-w-[260px]">
+                      <p>{t("timeline.tooltip")}</p>
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              )}
+              renderFileActions={(file) => {
+                if (file.isPreExisting) return null;
+                // Hide per-file timeline CTA on merged sub-files — only the primary
+                // exposes a per-file timeline.
+                if (file.mergeParentName) return null;
+                const key = sanitizeFilename(file.name);
+                const range = perFileTimeline[key] ?? null;
+                const hasRange = isValidRange(range);
+                return (
+                  <TooltipProvider delayDuration={200}>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span>
+                          <DateRangePicker
+                            value={range}
+                            align="end"
+                            minDate={isValidRange(masterTimeline) ? masterTimeline.start_date : undefined}
+                            maxDate={isValidRange(masterTimeline) ? masterTimeline.end_date : undefined}
+                            onSave={(r) => {
+                              setPerFileTimeline((prev) => {
+                                const next = { ...prev };
+                                if (r) next[key] = r;
+                                else delete next[key];
+                                return next;
+                              });
+                            }}
+                            trigger={
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className={cn(
+                                  "h-7 px-2 gap-1 text-xs",
+                                  hasRange
+                                    ? "text-primary hover:text-primary"
+                                    : "text-muted-foreground hover:text-foreground",
+                                )}
+                              >
+                                <CalendarClock className="h-3.5 w-3.5" />
+                                <span className="hidden sm:inline">
+                                  {hasRange ? formatRangeShort(range) : t("timeline.short")}
+                                </span>
+                              </Button>
+                            }
+                          />
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="left" className="max-w-[260px]">
+                        <p>{t("timeline.tooltip")}</p>
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                );
+              }}
               renderFileExtra={(file) => {
                 // Pre-existing badge
                 if (file.isPreExisting) {
