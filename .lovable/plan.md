@@ -1,119 +1,55 @@
-# Show "Account Name Mismatch" in Merged Tooltips
+# RCA: "Start Analysis" fails at ZIP upload step
 
-## Goal
+## What happened
 
-Backend now emits `owner_mismatch_alerts.json` inside the result ZIP whenever an account-owner name on a sub-file does not match the resolved owner of its primary. We need to surface this inside the existing **Merged** hover tooltip in three places:
+User uploaded 24 PDFs (~239 pages, JS GLOBE case). All 24 individual files uploaded fine, file records inserted, ZIP built locally — but the ZIP upload to Storage failed:
 
-- Analysis Results page (individual summary)
-- Case Preview / Detail page
-- Add or Remove Files page (FileUploader)
-
-UI requirement: next to the **eye (preview) icon** of any sub-file row inside the tooltip that appears in the alerts JSON, render small red text **"Account Name Mismatch"**. No other UI changes; no toast, no banner.
-
-Backward compat: if the JSON is absent, or a primary/sub is not listed in `alerts[].extracted_names`, no red text is shown — current behavior preserved.
-
-## Data shape recap
-
-```json
-{
-  "alerts": [
-    {
-      "primary_file": "ADIL_429902010084243.xlsx",
-      "extracted_names": [
-        { "file": "ADIL_...xlsx", "role": "primary", ... },
-        { "file": "Chawalas_...xlsx", "role": "sub", ... }
-      ]
-    }
-  ]
-}
+```
+✓ Created ZIP file, size: 104437 KB   ← ~102 MB
+☁️ Uploading ZIP to storage...
+POST .../storage/v1/object/case-files/.../case_..._1778477716615.zip → 400 Bad Request
+❌ Failed to upload ZIP: The object exceeded the maximum allowed size
 ```
 
-Logic: a sub-file is "mismatched" iff there exists an alert whose `primary_file` matches the parent name AND the sub-file appears in that alert's `extracted_names` with `role: "sub"`. (Subs without a mismatch are simply not listed in `extracted_names`, per spec.)
+## Root cause
 
-## Files to change
+The merged ZIP is **~102 MB**. The `case-files` Storage bucket has **no `file_size_limit` override**, so it falls back to the **Supabase project's global upload limit (50 MB)**. The 24 PDFs individually upload (each is well under 50 MB), but the combined ZIP blows past it.
 
-### 1. New utility — `src/utils/ownerMismatchAlerts.ts`
+Verified directly against `storage.buckets`:
 
-Tiny pure helpers (case-insensitive base-name compare, consistent with existing merge utils):
+| bucket | file_size_limit |
+|---|---|
+| case-files | `null` (uses 50 MB global default) |
+| result-files | 524 288 000 (~500 MB) ← already raised |
+| support-attachments | `null` |
+| shared-fund-trails | `null` |
 
-```ts
-export type OwnerMismatchAlerts = {
-  alerts: Array<{
-    primary_file: string;
-    extracted_names?: Array<{ file: string; role: "primary" | "sub" }>;
-  }>;
-};
+So `result-files` was lifted previously for the same reason, but `case-files` was missed. This is exactly the constraint flagged in memory `architecture/supabase-storage-upload-constraints` (50 MB global cap on direct PUTs).
 
-export function isSubMismatched(
-  alerts: OwnerMismatchAlerts | null | undefined,
-  primaryName: string,
-  subName: string,
-): boolean;
+The unrelated `app_settings 406` log (`maintenance_mode` row missing) is harmless noise — `.single()` failing on 0 rows; the hook already defaults to `{enabled: false}`. Not part of the failure.
 
-export function getMismatchedSubsFor(
-  alerts: OwnerMismatchAlerts | null | undefined,
-  primaryName: string,
-): Set<string>; // lowercased sub names
+## Fix
+
+Raise the `case-files` bucket `file_size_limit` to **524 288 000 bytes (500 MB)**, matching `result-files`. This is a one-line migration on `storage.buckets` and requires no frontend code changes — the existing `uploadInput.ts` flow will succeed for ZIPs up to 500 MB.
+
+```sql
+UPDATE storage.buckets
+SET file_size_limit = 524288000   -- 500 MB
+WHERE id = 'case-files';
 ```
 
-Plus a JSZip loader:
+## Why not change frontend instead
 
-```ts
-export async function loadOwnerMismatchAlerts(zip: JSZip): Promise<OwnerMismatchAlerts | null>;
-```
+- Streaming/chunked upload would require switching to `tus-js-client` (resumable uploads) — bigger refactor, and Supabase JS PUT still respects the bucket cap.
+- Splitting into multiple ZIPs breaks the backend contract (it expects one ZIP per job).
+- Raising the bucket limit is the correct, minimal change and is already the precedent set by `result-files`.
 
-Returns `null` if the file is missing or unparseable — never throws.
+## Optional follow-ups (not in this plan, flag only)
 
-### 2. `src/pages/app/CaseAnalysisResults.tsx`
+1. Add a clearer client-side error toast when ZIP > bucket limit, instead of the raw "exceeded the maximum allowed size".
+2. Seed an `app_settings` row for `maintenance_mode` so the 406 log stops appearing (cosmetic).
 
-- Inside the result-ZIP parser (around line ~700, alongside `timeline_config.json` extraction), load `owner_mismatch_alerts.json` into `parsedData.ownerMismatchAlerts`. Add the field to the parsed-data type (line ~105 area).
-- In the Merged tooltip render (around line 1987–2010), for each sub `<li>`, compute `mismatched = isSubMismatched(alerts, parentFileName, sub)` and render after the eye `Button`:
-  ```tsx
-  {mismatched && (
-    <span className="text-[10px] text-destructive font-medium ml-1 flex-shrink-0">
-      Account Name Mismatch
-    </span>
-  )}
-  ```
+## Files / changes
 
-### 3. `src/pages/app/CaseDetail.tsx`
-
-This page does not currently parse the result ZIP. Add a lightweight fetch (only when a result is available) using the existing `useSecureDownload().fetchFileForParsing` hook to pull just `owner_mismatch_alerts.json`:
-
-- New state `const [ownerAlerts, setOwnerAlerts] = useState<OwnerMismatchAlerts | null>(null);`
-- New effect that runs once when `hasResults` becomes true: fetch the result ZIP, `loadAsync`, then `loadOwnerMismatchAlerts(zip)`. Cache result; ignore failures silently.
-- In the Merged tooltip (lines 510–537), inside each sub `<li>` after the existing preview `Button`, render the same red `Account Name Mismatch` span when `isSubMismatched(ownerAlerts, file.file_name, sub)` is true.
-
-### 4. `src/components/app/FileUploader.tsx` + `src/pages/app/CaseUpload.tsx`
-
-The uploader has no direct ZIP access. Pass alerts in as a prop:
-
-- Add to `FileUploaderProps`:
-  ```ts
-  ownerMismatchAlerts?: OwnerMismatchAlerts | null;
-  ```
-- In the parent-row Merged tooltip (lines 525–537), inject the red span beside each sub name (no eye icon exists in this tooltip — render it inline at the end of the line):
-  ```tsx
-  <span className="break-all flex-1">{sub}</span>
-  {isSubMismatched(ownerMismatchAlerts, file.name, sub) && (
-    <span className="text-[10px] text-destructive font-medium flex-shrink-0">
-      Account Name Mismatch
-    </span>
-  )}
-  ```
-- In `CaseUpload.tsx → loadPreExistingFiles` (around line 394, where `merge_config.json` is read from the same `zipData`), also call `loadOwnerMismatchAlerts(zipData)` and store on a new `const [ownerMismatchAlerts, setOwnerMismatchAlerts] = useState(...)`. Pass it through to `<FileUploader ownerMismatchAlerts={...} />` (line 1016).
-
-### 5. i18n (optional)
-
-Add `caseDetail.accountNameMismatch: "Account Name Mismatch"` to `en.json` / `hi.json` and use `t(...)` for the three render sites. Hindi translation: `"खाता नाम बेमेल"`.
-
-## Out of scope
-
-- Persisting `owner_mismatch_alerts.json` across reruns. Backend will emit it fresh on every run, so a rerun without mismatches will simply not include the file → tooltip cleanly shows no red text. No DB column, no FE fallback persistence needed.
-- Forwarding the alerts JSON into the rerun ZIP (backend regenerates it).
-- Any UI outside the existing Merged hover tooltip (no banners, no badges on parent rows).
-- Backend changes.
-
-## Backward compatibility
-
-If the result ZIP lacks `owner_mismatch_alerts.json` (older cases, or new cases with no mismatches), all three helpers short-circuit to `false` / empty set → identical to current UI.
+- New migration: `supabase/migrations/<ts>_raise_case_files_bucket_limit.sql` — single UPDATE statement above.
+- No application code changes.
