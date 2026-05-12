@@ -63,6 +63,7 @@ import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import JSZip from "jszip";
 import { openRemoteZip } from "@/lib/remoteZip";
+import { tryOpenArtifactZip } from "@/lib/artifactZip";
 import * as XLSX from "xlsx";
 import { startJobFlow } from "@/hooks/useStartJob";
 import { useAuth } from "@/contexts/AuthContext";
@@ -336,6 +337,27 @@ export default function CaseAnalysisResults() {
       // falls back to a fully-downloaded JSZip — preserving 100% backward
       // compat with historical results.
       const t0 = performance.now();
+      // PHASE 4: try per-artifact storage first (manifest-based). If the
+      // backend has uploaded individual files + registered them via
+      // handle_result_upload(p_artifacts), we can fetch only what each
+      // tab needs without downloading any ZIP.
+      try {
+        const artifactZip = await tryOpenArtifactZip(id!);
+        if (artifactZip) {
+          console.log(
+            "[Analysis] ✓ Opened artifact-based result in",
+            (performance.now() - t0).toFixed(0),
+            "ms (",
+            Object.keys(artifactZip.files).length,
+            "artifacts )",
+          );
+          // The adapter is JSZip-shape compatible — loadAnalysisFiles works as-is.
+          return loadAnalysisFiles(artifactZip as unknown as JSZip, files);
+        }
+      } catch (artErr) {
+        console.warn("[Analysis] artifact path failed, falling back to ZIP:", artErr);
+      }
+
       let signedUrl: string | null = null;
       try {
         const secure = await getSecureFileUrl(id!, "result_zip");
