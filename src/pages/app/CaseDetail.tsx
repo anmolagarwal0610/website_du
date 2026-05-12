@@ -13,6 +13,7 @@ import { ArrowLeft, FileText, FileSpreadsheet, Clock, CheckCircle, Upload, Trash
 import DocumentHead from "@/components/common/DocumentHead";
 import DeleteCaseModal from "@/components/modals/DeleteCaseModal";
 import CaseStatusMessage from "@/components/app/CaseStatusMessage";
+import RetryAnalysisDialog from "@/components/app/RetryAnalysisDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import FilePreviewModal from "@/components/app/FilePreviewModal";
 import { getCaseCsvFiles } from "@/api/cases";
@@ -45,6 +46,7 @@ export default function CaseDetail() {
   const [previewFile, setPreviewFile] = useState<{ name: string; url: string } | null>(null);
   const [addFilesDialogOpen, setAddFilesDialogOpen] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
+  const [retryDialogOpen, setRetryDialogOpen] = useState(false);
   const [ownerAlerts, setOwnerAlerts] = useState<OwnerMismatchAlerts | null>(null);
   const { fetchFileForParsing, getSecureFileUrl } = useSecureDownload();
   
@@ -658,7 +660,35 @@ export default function CaseDetail() {
         )}
 
         {/* Status-specific Messages */}
-        {(case_.status === 'Failed' || case_.status === 'Timeout') && <CaseStatusMessage status={case_.status} onRetry={() => navigate(`/app/cases/${case_.id}/upload`)} caseId={case_.id} caseName={case_.name} />}
+        {(case_.status === 'Failed' || case_.status === 'Timeout') && (
+          <>
+            <CaseStatusMessage
+              status={case_.status}
+              onRetry={() => {
+                const hasPrevious = !!(case_.previous_result_zip_url || case_.result_zip_url || hasSecureResultFile);
+                if (hasPrevious) {
+                  setRetryDialogOpen(true);
+                } else {
+                  navigate(`/app/cases/${case_.id}/upload`);
+                }
+              }}
+              caseId={case_.id}
+              caseName={case_.name}
+            />
+            <RetryAnalysisDialog
+              open={retryDialogOpen}
+              onOpenChange={setRetryDialogOpen}
+              onRetryFromPreviousResults={() => {
+                setRetryDialogOpen(false);
+                navigate(`/app/cases/${case_.id}/upload?addFiles=true`);
+              }}
+              onRetryFromOriginalFiles={() => {
+                setRetryDialogOpen(false);
+                navigate(`/app/cases/${case_.id}/upload`);
+              }}
+            />
+          </>
+        )}
 
         {/* Results Placeholder */}
         <Card>
