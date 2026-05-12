@@ -709,12 +709,10 @@ export default function CaseAnalysisResults() {
   }, [analysisData, case_, user, id, files]);
 
   const loadAnalysisFiles = async (
-    arrayBuffer: ArrayBuffer,
+    zipData: JSZip,
     originalFiles: CaseFileRecord[],
   ): Promise<ParsedAnalysisData | null> => {
     try {
-      const zip = new JSZip();
-      const zipData = await zip.loadAsync(arrayBuffer);
 
       // Log ZIP file listing for debugging
       const allZipFiles = Object.keys(zipData.files).filter(f => !f.endsWith('/'));
