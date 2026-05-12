@@ -1175,7 +1175,7 @@ export default function CaseAnalysisResults() {
         parsedData.fundTracesData = null;
       }
 
-      parsedData.zipData = zip;
+      parsedData.zipData = zipData;
       return parsedData;
     } catch (error) {
       console.error("Failed to parse ZIP file:", error);
