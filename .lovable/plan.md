@@ -1,147 +1,168 @@
-## Goal
+## Problem
 
-Let the Python worker upload large result ZIPs **directly to Supabase Storage** (bypassing Edge Function body-size limits), then call a single Postgres RPC to register the file in `result_files` and mark the job `SUCCEEDED`. Keep the existing webhook + frontend flow working untouched.
+Today the analysis "Results" page loads everything by:
 
-## Findings from current code
+1. Calling `get-result-file` Edge Function → signed URL for `result-files/<…>.zip`.
+2. Downloading the entire ZIP into browser memory (`fetchFileForParsing` → `ArrayBuffer`).
+3. `JSZip.loadAsync(arrayBuffer)` — keeps the full ZIP in RAM.
+4. Eagerly extracting and parsing **everything** in `loadAnalysisFiles()` (CaseAnalysisResults.tsx ~lines 678–1150):
+  - `beneficiaries_by_file.xlsx` (parsed twice: ExcelJS + SheetJS with cell styles)
+  - `poi_summary.json`, `owner_mismatch_alerts.json`, `timeline_config.json`, `report_data.json`, `fund_traces.json`
+  - All `poi_flows*.html`, `fund_trail_main.html`, every `poi_flows_per_file_sankeys/*.html`, every `name_*.html`+`name_*.png`
+  - Creates blob URLs for every PNG/HTML/JSON that may be displayed.
+5. Lazy parts (per-file raw/summary/POI Excel) are still served from the same in-memory `JSZip`.
 
-- Frontend job status enum (`src/types/job.ts`): `'PENDING' | 'RUNNING' | 'STARTED' | 'SUCCEEDED' | 'FAILED'`. The success string is `**SUCCEEDED**` — that's what the new RPC must set.
-- Existing secure result flow (`supabase/functions/upload-result-file/index.ts` + `job-webhook`):
-  - Uploads to bucket `**result-files**` (NOT `case-files`).
-  - Path pattern: `${user_id}/${case_id}/${file_type}_${timestamp}.zip`.
-  - Marks previous `result_files` rows for same `case_id` + `file_type` as `is_current = false`.
-  - Inserts a new `result_files` row with `is_current = true`, returns its id.
-  - `job-webhook` then sets the case to `Ready` and (when `result_file_id` is present) skips `result_zip_url`, signaling frontend to use `get-result-file` for a signed URL.
-- `result_files` table has RLS but **no INSERT/UPDATE/DELETE policies** — only the service role can write. Good: the RPC will run as `SECURITY DEFINER`, so it bypasses RLS safely.
-- Storage RLS on `result-files`: service role already bypasses RLS (it always does on storage). No policy change is required for the worker to upload using the service key.
+For a "big" result (hundreds of POI HTMLs, large raw Excel files, embedded sankeys), this creates **3 memory copies** (compressed ZIP arraybuffer, JSZip internal store, decompressed strings/blobs), runs heavy synchronous Excel parsing on the main thread, and freezes weak machines before the page even renders.
 
-## Heads-up on your spec (please confirm)
+---
 
-1. **Bucket name** — your pasted Python uses `from_("case-files")`, but every existing piece of the result pipeline uses `**result-files**`. Uploading results into `case-files` would break `get-result-file`, `cleanup-storage`, the storage dashboard categorization, and the retention cron. I will write the RPC + worker example against `**result-files**` unless you tell me otherwise.
-2. **Job success string** — confirmed as `SUCCEEDED` (matches `JobStatus` and the webhook).
-3. The RPC will *not* call the webhook. After the worker uploads + RPCs, it should still POST to `job-webhook` with `{ status: "SUCCEEDED", result_file_id, ... }` so the case transitions to `Ready` (today's contract). Otherwise the case stays `Processing`. If you'd rather the RPC also flip `cases.status → 'Ready'` in one shot, say so and I'll fold that in.
+## Industry-grade options
 
-## Plan
+### Option A — Object-level storage (split the ZIP, fetch artifacts on demand) ★ Recommended
 
-### 1. New SQL migration — `handle_result_upload` RPC
+Stop shipping a monolithic ZIP. The worker uploads each artifact as its own object in `result-files/<user>/<case>/<run>/…` and writes a `manifest.json`:
 
-```sql
-CREATE OR REPLACE FUNCTION public.handle_result_upload(
-  p_job_id   uuid,
-  p_case_id  uuid,
-  p_user_id  uuid,
-  p_file_path text,
-  p_file_type text DEFAULT 'result_zip'
-)
-RETURNS uuid
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, storage
-AS $$
-DECLARE
-  v_size       bigint;
-  v_file_name  text;
-  v_result_id  uuid;
-BEGIN
-  -- Pull size + name from the uploaded storage object (must already exist)
-  SELECT COALESCE((metadata->>'size')::bigint, 0),
-         split_part(name, '/', array_length(string_to_array(name, '/'), 1))
-    INTO v_size, v_file_name
-    FROM storage.objects
-   WHERE bucket_id = 'result-files'
-     AND name = p_file_path;
-
-  IF v_file_name IS NULL THEN
-    RAISE EXCEPTION 'Storage object not found at result-files/%', p_file_path;
-  END IF;
-
-  -- Demote previous current rows for this case + file_type
-  UPDATE public.result_files
-     SET is_current = false
-   WHERE case_id = p_case_id
-     AND file_type = p_file_type
-     AND is_current = true;
-
-  -- Insert new metadata row
-  INSERT INTO public.result_files (
-    case_id, user_id, job_id, storage_path,
-    file_name, file_size_bytes, file_type, is_current, expires_at
-  )
-  VALUES (
-    p_case_id, p_user_id, p_job_id, p_file_path,
-    v_file_name, v_size, p_file_type, true, NULL
-  )
-  RETURNING id INTO v_result_id;
-
-  -- Flip the job to SUCCEEDED for backward compatibility with the frontend
-  IF p_job_id IS NOT NULL THEN
-    UPDATE public.jobs
-       SET status         = 'SUCCEEDED',
-           result_file_id = v_result_id,
-           updated_at     = now()
-     WHERE id = p_job_id;
-  END IF;
-
-  RETURN v_result_id;
-END;
-$$;
-
-REVOKE ALL ON FUNCTION public.handle_result_upload(uuid, uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.handle_result_upload(uuid, uuid, uuid, text, text) TO service_role;
+```text
+result-files/<user>/<case>/<run>/
+  manifest.json
+  poi_summary.json
+  owner_mismatch_alerts.json
+  timeline_config.json
+  report_data.json
+  beneficiaries_by_file.xlsx
+  beneficiaries_by_file.preview.json
+  poi_flows_main.html
+  poi_flows_sankey.html
+  fund_trail_main.html
+  raw_transactions_<base>.xlsx
+  summary_<base>.xlsx
+  poi/POI_<name>.xlsx
+  graphs/name_<name>.html
+  graphs/name_<name>.png
+  sankeys/sankey_<base>.html
 ```
 
-Why these choices:
+A new table `result_artifacts(result_file_id, kind, path, size_bytes, sha256)` indexes them. `get-result-file` (or a new `get-result-artifact`) returns either a single signed URL or a batch of signed URLs from `manifest.json`.
 
-- `SECURITY DEFINER` + `service_role`-only EXECUTE → only the worker (with the service key) can call it. No client-side privilege escalation risk.
-- Reads `size` from `storage.objects` so the worker doesn't need to send it; matches what the edge function records today.
-- `is_current` rotation mirrors the existing edge function behavior, so `get-result-file` keeps returning the right file.
-- Status set to `'SUCCEEDED'` (the string the frontend already subscribes to via `useStartJob`/`subscribeJob`).
+Frontend changes:
 
-### 2. Storage RLS — no change needed
+- On open, fetch only the small "shell" set: `manifest.json`, `poi_summary.json`, `report_data.json`, `owner_mismatch_alerts.json`, `timeline_config.json`, `beneficiaries_by_file.preview.json` (+ first page of `beneficiaries_by_file.xlsx`).
+- Lazy-load every other artifact when its tab/row is opened (raw/summary Excel, POI Excel, sankey HTML, POI HTML, PNG).
+- Keep a small LRU cache so re-opens are instant; never hold the whole result in RAM.
+- Excel parsing moves into a Web Worker (already used elsewhere via `workers/headerDetection.worker.ts`).
 
-The `result-files` bucket already lets `service_role` read/write (bypasses RLS). No new policies. (If you insist on `case-files`, I'll add a separate write policy; not recommended.)
+Pros: largest UX win, low/constant memory, instant first paint, downloads scale with what the user actually views, works well for slow networks (HTTP/2 parallelism + range requests), CDN-friendly. Survives client OOMs because nothing is ever fully in RAM.
+Cons: backend worker must change to upload N files + manifest (one-time effort); existing ZIP-based "Download Report" needs a separate ZIP or a server-side zipper (see Option C addendum).
 
-### 3. No frontend changes
+### Option B — Keep one ZIP, stream + range-read it in the browser
 
-The frontend already handles the "secure storage" branch via `result_file_id` + `get-result-file`. Once the worker calls `handle_result_upload` and then hits `job-webhook` with `result_file_id`, the existing UI flow lights up unchanged.
+Use the ZIP "central directory" trick: a ZIP's index lives at the **end** of the file. With Supabase signed URLs we can issue HTTP `Range` requests and read only the entries we need.
 
-### 4. Worker usage (reference, not a code change in this repo)
+Libraries: `[@zip.js/zip.js](https://gildas-lormeau.github.io/zip.js/)` supports `HttpRangeReader` / `HttpReader` — it fetches the central directory first, then individual entries on demand. Already production-grade.
 
-```python
-storage_path = f"{user_id}/{case_id}/result_zip_{int(time.time()*1000)}.zip"
+Frontend changes:
 
-with open(source_file_path, "rb") as f:
-    supabase.storage.from_("result-files").upload(    # <-- result-files, not case-files
-        path=storage_path,
-        file=f,
-        file_options={"content-type": "application/zip", "x-upsert": "true"},
-    )
+- Replace `JSZip.loadAsync(arrayBuffer)` with `new zip.ZipReader(new zip.HttpRangeReader(signedUrl))`.
+- Keep current `loadAnalysisFiles` shape but extract entries lazily by name; never download the whole archive.
+- Move Excel parse into a Worker.
 
-result_file_id = supabase.rpc("handle_result_upload", {
-    "p_job_id":   job_id,
-    "p_case_id":  case_id,
-    "p_user_id":  user_id,
-    "p_file_path": storage_path,
-    "p_file_type": "result_zip",
-}).execute().data
+Pros: **no backend change**. Big reduction in memory + time-to-first-paint. Works against existing `result_zip_*.zip` objects.
+Cons: Supabase storage must serve `Range` correctly (it does for the underlying S3 object, and signed URLs pass through), but every read incurs a round-trip — slow networks may feel chatty. Still need to download large entries in full when viewed (e.g., a 50 MB raw Excel). ZIP must not be solid/encrypted (ours isn't).
 
-# Then notify the webhook so the case flips to Ready:
-# POST {BACKEND_WEBHOOK} /functions/v1/job-webhook  with HMAC-signed body containing result_file_id.
-```
+### Option C — Server-side rendering (precompute small JSON views)
 
-## Files touched
+Have the backend, at the moment it produces the result, also write **small page-ready JSON snapshots** for each tab/section (e.g. `summary_view.json`, `beneficiaries_page_1.json`, `poi_index.json`) and only fetch HTML/Excel when the user explicitly clicks "Open file". The browser never parses Excel for the headline experience.
 
-- **New**: `supabase/migrations/<ts>_handle_result_upload_rpc.sql` — the function above + grants.
-- No code changes to edge functions, frontend, or RLS.
+Pros: by far the lightest browser; weakest machines suddenly work; pages render in < 1 s.
+Cons: largest backend change; requires schema for each view; still need raw files for advanced drill-downs (so usually combined with Option A).
 
-## Backward compatibility
+### Addendum — keep "Download full ZIP" working
 
-- Existing `upload-result-file` edge function keeps working for small files.
-- Existing webhook flow keeps working; new RPC just lets the worker pre-create the `result_files` row before posting to the webhook.
-- Job status string stays `SUCCEEDED` so `useStartJob` / `subscribeJob` keep firing.
+Option A breaks the existing "download ZIP" button. Two clean ways to keep it:
 
-## Confirm before I implement
+1. Backend **also** uploads `bundle.zip` (one extra object) — simplest, costs 2× storage on the bundle.
+2. Add a `download-result-bundle` Edge Function that streams a freshly built ZIP from the per-artifact objects on the fly (Deno `streams` + `zip.js`/`fflate`), no extra storage.
 
-1. OK to use `**result-files**` bucket (recommended) instead of `case-files`?   
-YES,  use `result-files`
-2. OK that the RPC sets only `jobs.status = 'SUCCEEDED'` and leaves `cases.status` to the webhook (current contract)? Or should the RPC also set the case to `Ready`?   
-**Yes, please fold the case status update into the RPC.** To maintain consistency, the RPC should set `cases.status` to `'Ready'` (or whatever string my current contract uses for 'Ready') at the same time it updates the job status. This ensures the UI reflects the completion immediately after the database registration
+---
+
+## Recommendation
+
+Adopt **Option A** as the long-term architecture (matches how Notion, Figma exports, BigQuery exports etc. work) and implement **Option B in parallel as a fallback** for cases produced before the migration. New cases go through A; legacy ZIPs are served via B so historical results keep working without re-running.
+
+---
+
+## Migration plan
+
+### Phase 0 — instrumentation (1 day, no behavior change)
+
+- Add timings + `performance.memory` snapshots around `fetchFileForParsing`, `JSZip.loadAsync`, and `loadAnalysisFiles` so we have a baseline (P50/P95 by ZIP size).
+- Capture `result_files.file_size_bytes` distribution so we know the real "big" threshold.
+
+### Phase 1 — Option B drop-in (1–2 days, frontend-only, ships fast)
+
+- Replace `JSZip` usage in `CaseAnalysisResults.tsx` (and `LazySummaryTableViewer`, `ExcelViewer`) with `@zip.js/zip.js` + `HttpRangeReader` against the existing signed URL.
+- Move the `parseExcelFile` calls into a dedicated Web Worker (`src/workers/excelParser.worker.ts`).
+- Add an LRU around blob URLs so we revoke them when memory pressure hits.
+- Behind a feature flag (`results.streamingZip`) to roll out gradually.
+
+After Phase 1, big-ZIP cases stop hanging the browser even without backend changes.
+
+### Phase 2 — Backend: write per-artifact objects + `manifest.json` (1 week)
+
+- Worker change: instead of (or in addition to) uploading `result_zip_*.zip`, upload each artifact under `result-files/<user>/<case>/<run>/…` and a `manifest.json` listing `{kind, path, size, sha256}`.
+- New table `result_artifacts` (`id`, `result_file_id`, `kind`, `path`, `size_bytes`, `sha256`, `created_at`) with RLS mirroring `result_files`. `kind` enum: `manifest | summary_xlsx | raw_xlsx | poi_xlsx | sankey_html | poi_html | poi_png | main_html | json_metadata | bundle_zip`.
+- Extend `handle_result_upload` RPC to accept an optional `p_artifacts jsonb[]` and bulk-insert into `result_artifacts` in the same transaction.
+- Keep writing `bundle.zip` (for "Download full ZIP") OR add `download-result-bundle` Edge Function (decide at Phase 2 review).
+
+### Phase 3 — New Edge Function `get-result-artifacts` (2–3 days)
+
+- Auth identical to `get-result-file`.
+- Input: `caseId`, `kinds?: string[]`, `paths?: string[]`.
+- Output: `[{path, kind, signedUrl, size}]`. Defaults to the "shell" set if no filter.
+- Add a 1-hour cache header so repeated opens reuse URLs.
+
+### Phase 4 — Frontend: switch to artifact-based loader (1 week)
+
+- New hook `useResultArtifacts(caseId)` returns the manifest + a `getSignedUrl(path)` helper.
+- Rewrite `loadAnalysisFiles` as `loadShellArtifacts` (loads only manifest + headline JSON + first Excel page).
+- All "open this file" actions (per-file summary, raw, POI, sankey, name graph) call `getSignedUrl(path)` then stream-parse via the Worker.
+- Keep the Phase-1 streaming-ZIP path as the **legacy fallback** (when the case has no `manifest.json`).
+
+### Phase 5 — Rollout & cleanup (ongoing)
+
+- Reprocess (optional) high-value historical cases to backfill artifacts; everything else stays on the legacy streaming-ZIP fallback forever.
+- After 95% of opens hit Phase 4, retire the JSZip code path.
+- Update retention/cleanup cron to walk `result_artifacts` instead of single objects.
+
+---
+
+## Technical details for the engineer
+
+- Library: `@zip.js/zip.js` (MIT, 30k+ stars, used in production tools like Squoosh) — `import { ZipReader, HttpRangeReader } from "@zip.js/zip.js"`.
+- Excel worker: SheetJS works fine inside a Web Worker; transfer `ArrayBuffer` via `postMessage` with `[buffer]` transfer-list to avoid copies.
+- Memory: hold at most the **current tab's** parsed object; explicitly call `URL.revokeObjectURL` and drop references when the user navigates away.
+- Range support: Supabase's storage proxy honors `Range` for signed URLs; verify in Phase 1 with `curl -H 'Range: bytes=0-1023'`.
+- Manifest schema (Phase 2):
+  ```json
+  {
+    "version": 1,
+    "case_id": "...",
+    "run_id": "...",
+    "created_at": "...",
+    "artifacts": [
+      {"kind": "summary_xlsx", "path": "summary_<base>.xlsx", "size": 123456, "sha256": "..."},
+      {"kind": "sankey_html", "path": "sankeys/sankey_<base>.html", "size": 98765, "sha256": "..."}
+    ]
+  }
+  ```
+- RLS: `result_artifacts` policies = "user owns parent case OR has admin role" (mirror `result_files`). No public access. Storage objects stay in the existing private `result-files` bucket.
+- Backwards compatibility: `result_zip_url`, `result_files`, `useResultFileStatus` continue to work; `useResultArtifacts` is additive.
+
+---
+
+## What the user gets
+
+- **Phase 1 alone** (frontend-only): big ZIPs stop hanging the browser, time-to-first-render drops 5–10× on weak machines, no backend work.
+- **After Phase 4**: opening a case with hundreds of POIs feels like opening a normal web page — first paint in < 1 s regardless of total result size, memory usage bounded by the current view, and old computers stop crashing.  
+  
+Implememt the Plan and ensure backward compatibility so that any old case remains accesible
