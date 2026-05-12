@@ -62,6 +62,7 @@ import { parseExcelFile, CellData } from "@/utils/excelParser";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import JSZip from "jszip";
+import { openRemoteZip } from "@/lib/remoteZip";
 import * as XLSX from "xlsx";
 import { startJobFlow } from "@/hooks/useStartJob";
 import { useAuth } from "@/contexts/AuthContext";
@@ -269,7 +270,7 @@ export default function CaseAnalysisResults() {
   const { hasResultFile: hasSecureResultFile, isLoading: resultStatusLoading } = useResultFileStatus(id);
 
   // Secure download hook for new storage + legacy URL fallback
-  const { fetchFileForParsing, downloadResultFile, isDownloading } = useSecureDownload();
+  const { fetchFileForParsing, getSecureFileUrl, downloadResultFile, isDownloading } = useSecureDownload();
 
   const toggleSummary = (index: number) => {
     setExpandedSummaries((prev) => {
@@ -327,14 +328,46 @@ export default function CaseAnalysisResults() {
       console.log("[Analysis] Legacy URL:", activeResultUrl ? "available" : "none");
       console.log("[Analysis] Secure file:", hasSecureResultFile ? "available" : "none");
 
-      // Try secure storage first, fall back to legacy URL
-      const arrayBuffer = await fetchFileForParsing(id!, activeResultUrl, "result_zip");
-      if (!arrayBuffer) {
-        console.error("[Analysis] Failed to fetch analysis files");
+      // STREAMING: open the result ZIP without downloading the whole archive.
+      // We resolve a signed URL via `getSecureFileUrl` (or fall back to the
+      // legacy public `result_zip_url`) and let zip.js read only the central
+      // directory + the entries we actually touch via HTTP Range requests.
+      // For old/edge cases where Range fails, openRemoteZip transparently
+      // falls back to a fully-downloaded JSZip — preserving 100% backward
+      // compat with historical results.
+      const t0 = performance.now();
+      let signedUrl: string | null = null;
+      try {
+        const secure = await getSecureFileUrl(id!, "result_zip");
+        if (secure?.signedUrl) signedUrl = secure.signedUrl;
+      } catch (e) {
+        console.warn("[Analysis] secure URL lookup failed, will try legacy:", e);
+      }
+      if (!signedUrl) signedUrl = activeResultUrl ?? null;
+      if (!signedUrl) {
+        console.error("[Analysis] No URL available for analysis files");
         throw new Error("Failed to fetch analysis files. Please try again.");
       }
-      console.log("[Analysis] ✓ Loaded", (arrayBuffer.byteLength / 1024 / 1024).toFixed(2), "MB");
-      return loadAnalysisFiles(arrayBuffer, files);
+
+      let zipData;
+      try {
+        zipData = await openRemoteZip(signedUrl);
+        console.log(
+          "[Analysis] ✓ Streaming ZIP opened in",
+          (performance.now() - t0).toFixed(0),
+          "ms (",
+          Object.keys(zipData.files).length,
+          "entries )",
+        );
+      } catch (streamErr) {
+        // Last-resort fallback (openRemoteZip already falls back internally).
+        console.warn("[Analysis] streaming open failed, downloading full ZIP:", streamErr);
+        const arrayBuffer = await fetchFileForParsing(id!, activeResultUrl, "result_zip");
+        if (!arrayBuffer) throw new Error("Failed to fetch analysis files. Please try again.");
+        const z = new JSZip();
+        zipData = await z.loadAsync(arrayBuffer);
+      }
+      return loadAnalysisFiles(zipData, files);
     },
     enabled: !!id && (case_?.status === "Ready" || ((case_?.status === "Failed" || case_?.status === "Timeout") && (!!case_?.previous_result_zip_url || hasSecureResultFile))) && !resultStatusLoading && hasAnyResults,
     staleTime: 30 * 60 * 1000, // 30 minutes - cache parsed results
