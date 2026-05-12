@@ -42,6 +42,8 @@ import {
 } from "@/utils/timelineConfig";
 import { listPreviousRawEntries } from "@/utils/rawFiles";
 import { loadOwnerMismatchAlerts } from "@/utils/ownerMismatchAlerts";
+import { tryOpenArtifactZip } from "@/lib/artifactZip";
+import { openRemoteZip } from "@/lib/remoteZip";
 
 interface FileItem {
   name: string;
@@ -95,7 +97,7 @@ export default function CaseUpload() {
   const workerRef = useRef<Worker | null>(null);
   const { hasAccess, pagesRemaining, loading: subLoading } = useSubscription();
   const { isMaintenanceMode, message: maintenanceMessage } = useMaintenanceMode();
-  const { fetchFileForParsing } = useSecureDownload();
+  const { fetchFileForParsing, getSecureFileUrl } = useSecureDownload();
 
   // Timeline state
   const [masterTimeline, setMasterTimeline] = useState<TimelineRange | null>(null);
@@ -365,15 +367,50 @@ export default function CaseUpload() {
       setOriginalDbFiles(dbFiles.map(f => f.file_name));
       console.log(`📁 Loaded ${dbFiles.length} DB files:`, dbFiles.map(f => f.file_name));
 
-      // Use secure download hook (handles both secure storage and legacy URLs)
-      const arrayBuffer = await fetchFileForParsing(caseId, legacyUrl || null, 'result_zip');
-      
-      if (!arrayBuffer) {
-        throw new Error("Failed to fetch result ZIP");
+      // 3-tier loader (matches CaseAnalysisResults):
+      //   1. per-artifact (lazy fetch, fastest — only the raw_transactions_*.xlsx
+      //      and 2 small JSONs end up downloaded);
+      //   2. streaming range-read ZIP;
+      //   3. legacy full-download fallback for very old cases.
+      let zipData: JSZip | null = null;
+
+      try {
+        const artifactZip = await tryOpenArtifactZip(caseId);
+        if (artifactZip) {
+          zipData = artifactZip as unknown as JSZip;
+          console.log("[AddFiles] ✓ Opened artifact-based result");
+        }
+      } catch (e) {
+        console.warn("[AddFiles] artifact path failed:", e);
       }
 
-      const zip = new JSZip();
-      const zipData = await zip.loadAsync(arrayBuffer);
+      if (!zipData) {
+        try {
+          let signedUrl: string | null = null;
+          try {
+            const secure = await getSecureFileUrl(caseId, "result_zip");
+            if (secure?.signedUrl) signedUrl = secure.signedUrl;
+          } catch (e) {
+            console.warn("[AddFiles] secure URL lookup failed:", e);
+          }
+          if (!signedUrl) signedUrl = legacyUrl ?? null;
+          if (signedUrl) {
+            zipData = await openRemoteZip(signedUrl);
+            console.log("[AddFiles] ✓ Opened streaming ZIP");
+          }
+        } catch (e) {
+          console.warn("[AddFiles] streaming open failed:", e);
+        }
+      }
+
+      if (!zipData) {
+        const arrayBuffer = await fetchFileForParsing(caseId, legacyUrl || null, "result_zip");
+        if (!arrayBuffer) {
+          throw new Error("Failed to fetch result ZIP");
+        }
+        zipData = await new JSZip().loadAsync(arrayBuffer);
+        console.log("[AddFiles] ✓ Opened legacy full-download ZIP");
+      }
 
       // Prefer raw_transactions_overall_*.xlsx; fall back to raw_transactions_*.xlsx.
       const rawEntries = listPreviousRawEntries(zipData);

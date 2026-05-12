@@ -12,6 +12,8 @@ interface CleanupResult {
   oldResultFilesDeleted: number;
   orphanedResultRecordsDeleted: number;
   orphanedResultStorageDeleted: number;
+  artifactsDeleted: number;
+  orphanRunFoldersDeleted: number;
   sharedFundTrailsDeleted: number;
   orphanedSharedTrailsDeleted: number;
   totalBytesFreed: number;
@@ -37,6 +39,8 @@ Deno.serve(async (req) => {
       oldResultFilesDeleted: 0,
       orphanedResultRecordsDeleted: 0,
       orphanedResultStorageDeleted: 0,
+      artifactsDeleted: 0,
+      orphanRunFoldersDeleted: 0,
       sharedFundTrailsDeleted: 0,
       orphanedSharedTrailsDeleted: 0,
       totalBytesFreed: 0,
@@ -46,6 +50,59 @@ Deno.serve(async (req) => {
     const { data: allCases } = await supabase.from('cases').select('id');
     const caseIds = new Set((allCases || []).map(c => c.id));
     console.log(`📊 Found ${caseIds.size} active cases in database`);
+
+    // Helper: cascade-delete artifact storage objects + result_artifacts rows
+    // for a given list of result_file_ids (used by Steps 4 + 5).
+    async function deleteArtifactsForResultFiles(resultFileIds: string[]) {
+      if (resultFileIds.length === 0) return;
+      // Fetch in batches to keep the IN(...) list reasonable
+      let allPaths: string[] = [];
+      for (let i = 0; i < resultFileIds.length; i += 100) {
+        const batch = resultFileIds.slice(i, i + 100);
+        const { data: arts } = await supabase
+          .from('result_artifacts')
+          .select('path')
+          .in('result_file_id', batch);
+        if (arts && arts.length > 0) {
+          allPaths.push(...arts.map((a: { path: string }) => a.path));
+        }
+      }
+      if (allPaths.length > 0) {
+        for (let i = 0; i < allPaths.length; i += 100) {
+          await supabase.storage.from('result-files').remove(allPaths.slice(i, i + 100));
+        }
+      }
+      for (let i = 0; i < resultFileIds.length; i += 100) {
+        await supabase.from('result_artifacts').delete().in('result_file_id', resultFileIds.slice(i, i + 100));
+      }
+      result.artifactsDeleted += allPaths.length;
+    }
+
+    // Helper: recursively delete every object under a storage prefix.
+    async function deleteFolderRecursive(bucket: string, prefix: string) {
+      const stack: string[] = [prefix];
+      const allPaths: string[] = [];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        const { data: entries } = await supabase.storage
+          .from(bucket)
+          .list(cur, { limit: 1000 });
+        for (const e of entries ?? []) {
+          if (e.name === '.emptyFolderPlaceholder') continue;
+          const p = `${cur}/${e.name}`;
+          // Folders have no `id` in storage.list output
+          if ((e as { id: string | null }).id === null) {
+            stack.push(p);
+          } else {
+            allPaths.push(p);
+          }
+        }
+      }
+      for (let i = 0; i < allPaths.length; i += 100) {
+        await supabase.storage.from(bucket).remove(allPaths.slice(i, i + 100));
+      }
+      return allPaths.length;
+    }
 
     // ============================================
     // STEP 1: Delete duplicate ZIP files in case-files bucket
@@ -239,6 +296,10 @@ Deno.serve(async (req) => {
         }
 
         if (pathsToDelete.length > 0) {
+          // Cascade-delete per-artifact storage objects + rows for the
+          // result_files we're about to remove.
+          await deleteArtifactsForResultFiles(idsToDelete);
+
           // Delete from storage in batches of 100
           for (let i = 0; i < pathsToDelete.length; i += 100) {
             const batch = pathsToDelete.slice(i, i + 100);
@@ -278,7 +339,10 @@ Deno.serve(async (req) => {
         if (orphanedResults.length > 0) {
           const pathsToDelete = orphanedResults.map(f => f.storage_path);
           const idsToDelete = orphanedResults.map(f => f.id);
-          
+
+          // Cascade-delete artifacts first
+          await deleteArtifactsForResultFiles(idsToDelete);
+
           // Delete from storage
           await supabase.storage.from('result-files').remove(pathsToDelete);
           
@@ -324,22 +388,40 @@ Deno.serve(async (req) => {
               
               // Check if this case exists
               if (!caseIds.has(caseFolder.name)) {
-                const { data: files } = await supabase.storage
+                // Recursively delete the entire case folder (covers run_<ts>/ subtrees)
+                const deleted = await deleteFolderRecursive(
+                  'result-files',
+                  `${userFolder.name}/${caseFolder.name}`,
+                );
+                if (deleted > 0) {
+                  result.orphanedResultStorageDeleted += deleted;
+                  console.log(`  ✓ Deleted ${deleted} orphaned files from result-files/${userFolder.name}/${caseFolder.name}`);
+                }
+              } else {
+                // Case still exists — sweep orphan run_<ts>/ folders that no longer
+                // map to a result_files.storage_path (e.g. failed uploads, retired runs).
+                const { data: rfRows } = await supabase
+                  .from('result_files')
+                  .select('storage_path')
+                  .eq('case_id', caseFolder.name);
+                const livePrefixes = new Set(
+                  (rfRows ?? []).map((r: { storage_path: string }) =>
+                    r.storage_path.replace(/\/[^/]+$/, ''),
+                  ),
+                );
+                const { data: runFolders } = await supabase.storage
                   .from('result-files')
-                  .list(`${userFolder.name}/${caseFolder.name}`);
-                
-                if (files && files.length > 0) {
-                  const filePaths = files.map(
-                    f => `${userFolder.name}/${caseFolder.name}/${f.name}`
-                  );
-                  
-                  const { error: delError } = await supabase.storage
-                    .from('result-files')
-                    .remove(filePaths);
-                  
-                  if (!delError) {
-                    result.orphanedResultStorageDeleted += files.length;
-                    console.log(`  ✓ Deleted ${files.length} orphaned files from result-files/${userFolder.name}/${caseFolder.name}`);
+                  .list(`${userFolder.name}/${caseFolder.name}`, { limit: 500 });
+                for (const rf of runFolders ?? []) {
+                  if (rf.name === '.emptyFolderPlaceholder') continue;
+                  if (!rf.name.startsWith('run_')) continue;
+                  const fullPrefix = `${userFolder.name}/${caseFolder.name}/${rf.name}`;
+                  if (livePrefixes.has(fullPrefix)) continue;
+                  const deleted = await deleteFolderRecursive('result-files', fullPrefix);
+                  if (deleted > 0) {
+                    result.orphanRunFoldersDeleted += 1;
+                    result.orphanedResultStorageDeleted += deleted;
+                    console.log(`  ✓ Removed orphan run folder ${fullPrefix} (${deleted} files)`);
                   }
                 }
               }
@@ -449,6 +531,7 @@ Deno.serve(async (req) => {
       result.oldResultFilesDeleted +
       result.orphanedResultRecordsDeleted +
       result.orphanedResultStorageDeleted +
+      result.artifactsDeleted +
       result.sharedFundTrailsDeleted +
       result.orphanedSharedTrailsDeleted;
 
@@ -469,6 +552,8 @@ Deno.serve(async (req) => {
           oldResultVersions: result.oldResultFilesDeleted,
           orphanedResultRecords: result.orphanedResultRecordsDeleted,
           orphanedResultStorage: result.orphanedResultStorageDeleted,
+          artifactsDeleted: result.artifactsDeleted,
+          orphanRunFoldersDeleted: result.orphanRunFoldersDeleted,
           sharedFundTrails: result.sharedFundTrailsDeleted,
           orphanedSharedTrails: result.orphanedSharedTrailsDeleted,
         }
