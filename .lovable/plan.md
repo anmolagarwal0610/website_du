@@ -1,119 +1,230 @@
-# Show "Account Name Mismatch" in Merged Tooltips
+## Status check
 
-## Goal
+Good news — most of the rerun path **already benefits from the artifact flow** without code changes, because `analysisData.zipData` on the Results page is now the JSZip-shaped `artifactZip` adapter (lazy fetch per file). What still needs fixing are the two places that **download the full ZIP via `fetchFileForParsing`** before opening it with JSZip, plus the storage-cleanup cron.
 
-Backend now emits `owner_mismatch_alerts.json` inside the result ZIP whenever an account-owner name on a sub-file does not match the resolved owner of its primary. We need to surface this inside the existing **Merged** hover tooltip in three places:
+```text
+Place                               | Today                                  | Action
+------------------------------------+----------------------------------------+----------------------------
+1) Apply Changes (Results page)     | uses analysisData.zipData (artifactZip)| ✅ already lazy — verify only
+2) Add/Remove Files → CaseUpload    | fetchFileForParsing + JSZip.loadAsync  | 🔧 use tryOpenArtifactZip
+3) CaseDetail owner_mismatch loader | fetchFileForParsing + JSZip.loadAsync  | 🔧 use tryOpenArtifactZip
+4) Storage cleanup cron at midnight | cleans result_files only               | 🔧 also clean result_artifacts + run_* folders
+```
 
-- Analysis Results page (individual summary)
-- Case Preview / Detail page
-- Add or Remove Files page (FileUploader)
+No backend / RPC / DB schema changes needed — the worker, RPC, `result_artifacts` table, and cron job already exist.
 
-UI requirement: next to the **eye (preview) icon** of any sub-file row inside the tooltip that appears in the alerts JSON, render small red text **"Account Name Mismatch"**. No other UI changes; no toast, no banner.
+---
 
-Backward compat: if the JSON is absent, or a primary/sub is not listed in `alerts[].extracted_names`, no red text is shown — current behavior preserved.
+## 1) Verify Apply Changes (Results page) — no code change
 
-## Data shape recap
+`handleApplyChanges` (CaseAnalysisResults.tsx) iterates `analysisData.zipData` and calls `.file(name).async("arraybuffer")` only on the entries it actually copies into `reanalysis.zip` (the `raw_transactions_*.xlsx` files + `merge_config.json` + `timeline_config.json`).
 
-```json
-{
-  "alerts": [
-    {
-      "primary_file": "ADIL_429902010084243.xlsx",
-      "extracted_names": [
-        { "file": "ADIL_...xlsx", "role": "primary", ... },
-        { "file": "Chawalas_...xlsx", "role": "sub", ... }
-      ]
-    }
-  ]
+- When the case has artifacts, `analysisData.zipData` is the `artifactZip` adapter, which **fetches each file from storage on demand**. So a rerun that previously needed all raw Excel + JSON now downloads only those files (≈ N × raw Excel size, no HTML/PNG/POI Excel).
+- Legacy cases (no artifacts) keep using the streaming-ZIP / full-ZIP fallback.
+
+**Action:** add one console.log line + manual test on a real case to confirm only the expected files are fetched. No code change required beyond logging.
+
+---
+
+## 2) `src/pages/app/CaseUpload.tsx` — `loadPreExistingFiles`
+
+Currently (≈ lines 360–410) it does:
+
+```ts
+const arrayBuffer = await fetchFileForParsing(caseId, legacyUrl || null, 'result_zip');
+const zip = new JSZip();
+const zipData = await zip.loadAsync(arrayBuffer);
+```
+
+Replace with the same 3-tier strategy used on the Results page:
+
+```ts
+import { tryOpenArtifactZip } from "@/lib/artifactZip";
+import { openRemoteZip } from "@/lib/remoteZip";
+
+let zipData: JSZip | null = null;
+
+// Tier 1 — per-artifact (fastest, fetches only raw_transactions_* + merge_config + owner_mismatch_alerts)
+zipData = (await tryOpenArtifactZip(caseId)) as unknown as JSZip | null;
+
+// Tier 2 — streaming ZIP (range-read, no full download)
+if (!zipData) {
+  try {
+    const secure = await getSecureFileUrl(caseId, "result_zip");
+    const signedUrl = secure?.signedUrl ?? legacyUrl ?? null;
+    if (signedUrl) zipData = await openRemoteZip(signedUrl);
+  } catch (e) {
+    console.warn("[AddFiles] streaming open failed:", e);
+  }
+}
+
+// Tier 3 — legacy full download (preserved for very old cases)
+if (!zipData) {
+  const arrayBuffer = await fetchFileForParsing(caseId, legacyUrl || null, "result_zip");
+  if (!arrayBuffer) throw new Error("Failed to fetch result ZIP");
+  zipData = await new JSZip().loadAsync(arrayBuffer);
 }
 ```
 
-Logic: a sub-file is "mismatched" iff there exists an alert whose `primary_file` matches the parent name AND the sub-file appears in that alert's `extracted_names` with `role: "sub"`. (Subs without a mismatch are simply not listed in `extracted_names`, per spec.)
+The rest of the function (`listPreviousRawEntries`, `merge_config.json`, `owner_mismatch_alerts.json`) is **unchanged** — it already uses the JSZip subset that all three adapters expose.
 
-## Files to change
+Net effect: in Add/Remove Files, instead of a 100 MB ZIP download, the browser fetches only the few raw Excels (~5–20 MB total) and 2 small JSONs.
 
-### 1. New utility — `src/utils/ownerMismatchAlerts.ts`
+---
 
-Tiny pure helpers (case-insensitive base-name compare, consistent with existing merge utils):
+## 3) `src/pages/app/CaseDetail.tsx` — owner mismatch loader (≈ lines 67–84)
 
-```ts
-export type OwnerMismatchAlerts = {
-  alerts: Array<{
-    primary_file: string;
-    extracted_names?: Array<{ file: string; role: "primary" | "sub" }>;
-  }>;
-};
-
-export function isSubMismatched(
-  alerts: OwnerMismatchAlerts | null | undefined,
-  primaryName: string,
-  subName: string,
-): boolean;
-
-export function getMismatchedSubsFor(
-  alerts: OwnerMismatchAlerts | null | undefined,
-  primaryName: string,
-): Set<string>; // lowercased sub names
-```
-
-Plus a JSZip loader:
+Currently it always fetches the full ZIP just to read one ~10 KB JSON. Same 3-tier swap:
 
 ```ts
-export async function loadOwnerMismatchAlerts(zip: JSZip): Promise<OwnerMismatchAlerts | null>;
+import { tryOpenArtifactZip } from "@/lib/artifactZip";
+import { openRemoteZip } from "@/lib/remoteZip";
+
+useEffect(() => {
+  if (!id || !hasResults) return;
+  let cancelled = false;
+  (async () => {
+    try {
+      let zip: JSZip | null = (await tryOpenArtifactZip(id)) as unknown as JSZip | null;
+
+      if (!zip) {
+        try {
+          const secure = await getSecureFileUrl(id, "result_zip");
+          const signedUrl = secure?.signedUrl ?? case_?.result_zip_url ?? null;
+          if (signedUrl) zip = await openRemoteZip(signedUrl);
+        } catch { /* fall through */ }
+      }
+
+      if (!zip) {
+        const buf = await fetchFileForParsing(id, case_?.result_zip_url, "result_zip");
+        if (!buf || cancelled) return;
+        zip = await new JSZip().loadAsync(buf);
+      }
+
+      const alerts = await loadOwnerMismatchAlerts(zip);
+      if (!cancelled) setOwnerAlerts(alerts);
+    } catch (e) {
+      console.warn("[CaseDetail] Failed to load owner mismatch alerts:", e);
+    }
+  })();
+  return () => { cancelled = true; };
+}, [id, hasResults, case_?.result_zip_url, case_?.updated_at, fetchFileForParsing]);
 ```
 
-Returns `null` if the file is missing or unparseable — never throws.
+(`getSecureFileUrl` already comes from `useSecureDownload` — add it to the existing destructure on line 47.)
 
-### 2. `src/pages/app/CaseAnalysisResults.tsx`
+For an artifact case this drops the page from "fetch 100 MB" to "fetch 1 file × ~10 KB".
 
-- Inside the result-ZIP parser (around line ~700, alongside `timeline_config.json` extraction), load `owner_mismatch_alerts.json` into `parsedData.ownerMismatchAlerts`. Add the field to the parsed-data type (line ~105 area).
-- In the Merged tooltip render (around line 1987–2010), for each sub `<li>`, compute `mismatched = isSubMismatched(alerts, parentFileName, sub)` and render after the eye `Button`:
-  ```tsx
-  {mismatched && (
-    <span className="text-[10px] text-destructive font-medium ml-1 flex-shrink-0">
-      Account Name Mismatch
-    </span>
-  )}
-  ```
+---
 
-### 3. `src/pages/app/CaseDetail.tsx`
+## 4) Storage cleanup at midnight — extend the existing cron
 
-This page does not currently parse the result ZIP. Add a lightweight fetch (only when a result is available) using the existing `useSecureDownload().fetchFileForParsing` hook to pull just `owner_mismatch_alerts.json`:
+There is already a cron `nightly-storage-cleanup` (`0 0 * * *`) calling `cleanup-storage`. Today it cleans the `result_files` table + `result-files/<user>/<case>/<file>.zip` objects, but it doesn't know about the new `result_artifacts` table or the `run_<ts>/...` subfolders.
 
-- New state `const [ownerAlerts, setOwnerAlerts] = useState<OwnerMismatchAlerts | null>(null);`
-- New effect that runs once when `hasResults` becomes true: fetch the result ZIP, `loadAsync`, then `loadOwnerMismatchAlerts(zip)`. Cache result; ignore failures silently.
-- In the Merged tooltip (lines 510–537), inside each sub `<li>` after the existing preview `Button`, render the same red `Account Name Mismatch` span when `isSubMismatched(ownerAlerts, file.file_name, sub)` is true.
+Two small additions to `supabase/functions/cleanup-storage/index.ts`:
 
-### 4. `src/components/app/FileUploader.tsx` + `src/pages/app/CaseUpload.tsx`
+### 4a. Cascade-delete `result_artifacts` when `result_files` rows are deleted
 
-The uploader has no direct ZIP access. Pass alerts in as a prop:
+In **Step 4** ("Retain only 2 latest result files per case") and **Step 5** ("orphaned result_files"), before deleting the `result_files` rows:
 
-- Add to `FileUploaderProps`:
-  ```ts
-  ownerMismatchAlerts?: OwnerMismatchAlerts | null;
-  ```
-- In the parent-row Merged tooltip (lines 525–537), inject the red span beside each sub name (no eye icon exists in this tooltip — render it inline at the end of the line):
-  ```tsx
-  <span className="break-all flex-1">{sub}</span>
-  {isSubMismatched(ownerMismatchAlerts, file.name, sub) && (
-    <span className="text-[10px] text-destructive font-medium flex-shrink-0">
-      Account Name Mismatch
-    </span>
-  )}
-  ```
-- In `CaseUpload.tsx → loadPreExistingFiles` (around line 394, where `merge_config.json` is read from the same `zipData`), also call `loadOwnerMismatchAlerts(zipData)` and store on a new `const [ownerMismatchAlerts, setOwnerMismatchAlerts] = useState(...)`. Pass it through to `<FileUploader ownerMismatchAlerts={...} />` (line 1016).
+```ts
+// Delete artifact storage objects for these result_files
+const { data: arts } = await supabase
+  .from('result_artifacts')
+  .select('path')
+  .in('result_file_id', idsToDelete);
 
-### 5. i18n (optional)
+if (arts && arts.length > 0) {
+  const artPaths = arts.map(a => a.path);
+  for (let i = 0; i < artPaths.length; i += 100) {
+    await supabase.storage.from('result-files').remove(artPaths.slice(i, i + 100));
+  }
+  // result_artifacts rows themselves
+  await supabase.from('result_artifacts').delete().in('result_file_id', idsToDelete);
+  result.artifactsDeleted = (result.artifactsDeleted || 0) + arts.length;
+}
+```
 
-Add `caseDetail.accountNameMismatch: "Account Name Mismatch"` to `en.json` / `hi.json` and use `t(...)` for the three render sites. Hindi translation: `"खाता नाम बेमेल"`.
+### 4b. Sweep orphan `run_<ts>/` folders inside each case folder (Step 6 already walks them)
 
-## Out of scope
+Replace the inner loop's "list files" with a recursive list so it picks up `run_<ts>/` and `run_<ts>/poi_flows_per_file_sankeys/` objects, and delete any `run_<ts>/` whose corresponding `result_file_id` is no longer in `result_files`. Concretely, for each `<user>/<case>/run_<ts>` prefix:
 
-- Persisting `owner_mismatch_alerts.json` across reruns. Backend will emit it fresh on every run, so a rerun without mismatches will simply not include the file → tooltip cleanly shows no red text. No DB column, no FE fallback persistence needed.
-- Forwarding the alerts JSON into the rerun ZIP (backend regenerates it).
-- Any UI outside the existing Merged hover tooltip (no banners, no badges on parent rows).
-- Backend changes.
+```ts
+const { data: rfRows } = await supabase
+  .from('result_files')
+  .select('storage_path')
+  .eq('case_id', caseFolder.name);
+const livePrefixes = new Set(
+  (rfRows ?? []).map(r => r.storage_path.replace(/\/bundle\.zip$/, ''))
+);
+
+const { data: runFolders } = await supabase.storage
+  .from('result-files')
+  .list(`${userFolder.name}/${caseFolder.name}`, { limit: 500 });
+
+for (const rf of runFolders ?? []) {
+  if (!rf.name.startsWith('run_')) continue;
+  const fullPrefix = `${userFolder.name}/${caseFolder.name}/${rf.name}`;
+  if (livePrefixes.has(fullPrefix)) continue;          // still referenced — keep
+  // delete the entire run_* tree
+  await deleteFolderRecursive('result-files', fullPrefix, supabase);
+}
+```
+
+Add a small helper:
+
+```ts
+async function deleteFolderRecursive(bucket: string, prefix: string, supabase: any) {
+  const stack = [prefix];
+  const allPaths: string[] = [];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    const { data: entries } = await supabase.storage.from(bucket).list(cur, { limit: 1000 });
+    for (const e of entries ?? []) {
+      const p = `${cur}/${e.name}`;
+      if (e.id === null) stack.push(p);  // sub-folder
+      else allPaths.push(p);
+    }
+  }
+  for (let i = 0; i < allPaths.length; i += 100) {
+    await supabase.storage.from(bucket).remove(allPaths.slice(i, i + 100));
+  }
+}
+```
+
+### 4c. Update `delete_case_storage_files` trigger (already deletes `result_files`)
+
+The existing trigger removes `case-files`/`result-files` objects matching `'%/' || OLD.id::text || '/%'`, which **already covers the new `<user>/<case>/run_<ts>/...` paths** (the `case_id` segment matches). Add **one extra DELETE** so artifact rows are removed at the same instant the case is deleted (currently they'd be cleaned only at midnight):
+
+```sql
+DELETE FROM public.result_artifacts WHERE case_id = OLD.id;
+```
+
+This is a 1-line schema migration and is safe (CASCADE-equivalent behavior).
+
+No cron schedule change is needed — it already runs at midnight.
+
+---
+
+## Summary of files touched
+
+| File | Change |
+|------|--------|
+| `src/pages/app/CaseUpload.tsx` | 3-tier loader in `loadPreExistingFiles` |
+| `src/pages/app/CaseDetail.tsx` | 3-tier loader in owner-mismatch effect |
+| `src/pages/app/CaseAnalysisResults.tsx` | one console.log to confirm artifact reuse on Apply Changes |
+| `supabase/functions/cleanup-storage/index.ts` | cascade-delete `result_artifacts`, sweep orphan `run_*/` folders |
+| New migration | add `DELETE FROM result_artifacts WHERE case_id = OLD.id;` to `delete_case_storage_files()` trigger |
 
 ## Backward compatibility
 
-If the result ZIP lacks `owner_mismatch_alerts.json` (older cases, or new cases with no mismatches), all three helpers short-circuit to `false` / empty set → identical to current UI.
+- Every code path keeps the legacy fallback (`fetchFileForParsing` + `JSZip.loadAsync`).
+- Cleanup additions only delete what's already orphaned; they never touch `is_current = true` rows or live `run_<ts>/` prefixes.
+- No frontend contract changes — `analysisData.zipData`, `listPreviousRawEntries`, `loadOwnerMismatchAlerts` continue to work unchanged.
+
+## How to verify
+
+1. Open an artifact-enabled case, click **Add Files** — DevTools Network should show only `raw_transactions_*.xlsx` + `merge_config.json` + `owner_mismatch_alerts.json` GETs to `result-files/...`, not a `bundle.zip` GET.
+2. From the Results page, merge two names and click **Apply Changes** — same network pattern; the `reanalysis.zip` POST still goes to the backend.
+3. Delete a case → confirm `result_artifacts` rows for that case_id are gone immediately (SQL: `select count(*) from result_artifacts where case_id = '…';`).
+4. Manually invoke `cleanup-storage` once after the changes; confirm orphan `run_<ts>/` folders are removed and `result_artifacts` row count drops accordingly.

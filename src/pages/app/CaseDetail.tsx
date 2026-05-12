@@ -13,6 +13,7 @@ import { ArrowLeft, FileText, FileSpreadsheet, Clock, CheckCircle, Upload, Trash
 import DocumentHead from "@/components/common/DocumentHead";
 import DeleteCaseModal from "@/components/modals/DeleteCaseModal";
 import CaseStatusMessage from "@/components/app/CaseStatusMessage";
+import RetryAnalysisDialog from "@/components/app/RetryAnalysisDialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import FilePreviewModal from "@/components/app/FilePreviewModal";
 import { getCaseCsvFiles } from "@/api/cases";
@@ -26,6 +27,8 @@ import {
   type OwnerMismatchAlerts,
 } from "@/utils/ownerMismatchAlerts";
 import { useSecureDownload } from "@/hooks/useSecureDownload";
+import { tryOpenArtifactZip } from "@/lib/artifactZip";
+import { openRemoteZip } from "@/lib/remoteZip";
 export default function CaseDetail() {
   const { t } = useTranslation();
   const {
@@ -43,8 +46,9 @@ export default function CaseDetail() {
   const [previewFile, setPreviewFile] = useState<{ name: string; url: string } | null>(null);
   const [addFilesDialogOpen, setAddFilesDialogOpen] = useState(false);
   const [downloadingAll, setDownloadingAll] = useState(false);
+  const [retryDialogOpen, setRetryDialogOpen] = useState(false);
   const [ownerAlerts, setOwnerAlerts] = useState<OwnerMismatchAlerts | null>(null);
-  const { fetchFileForParsing } = useSecureDownload();
+  const { fetchFileForParsing, getSecureFileUrl } = useSecureDownload();
   
   // Check for secure result files (new flow where result_zip_url is null)
   const { hasResultFile: hasSecureResultFile } = useResultFileStatus(id);
@@ -69,9 +73,38 @@ export default function CaseDetail() {
     let cancelled = false;
     (async () => {
       try {
-        const buf = await fetchFileForParsing(id, case_?.result_zip_url, "result_zip");
-        if (!buf || cancelled) return;
-        const zip = await new JSZip().loadAsync(buf);
+        // 3-tier loader: artifact (lazy, only fetches owner_mismatch_alerts.json) →
+        // streaming ZIP → legacy full download.
+        let zip: JSZip | null = null;
+
+        try {
+          const artifactZip = await tryOpenArtifactZip(id);
+          if (artifactZip) zip = artifactZip as unknown as JSZip;
+        } catch (e) {
+          console.warn("[CaseDetail] artifact path failed:", e);
+        }
+
+        if (!zip) {
+          try {
+            let signedUrl: string | null = null;
+            try {
+              const secure = await getSecureFileUrl(id, "result_zip");
+              if (secure?.signedUrl) signedUrl = secure.signedUrl;
+            } catch { /* fall through */ }
+            if (!signedUrl) signedUrl = case_?.result_zip_url ?? null;
+            if (signedUrl) zip = await openRemoteZip(signedUrl);
+          } catch (e) {
+            console.warn("[CaseDetail] streaming open failed:", e);
+          }
+        }
+
+        if (!zip) {
+          const buf = await fetchFileForParsing(id, case_?.result_zip_url, "result_zip");
+          if (!buf || cancelled) return;
+          zip = await new JSZip().loadAsync(buf);
+        }
+
+        if (cancelled) return;
         const alerts = await loadOwnerMismatchAlerts(zip);
         if (!cancelled) setOwnerAlerts(alerts);
       } catch (e) {
@@ -627,7 +660,35 @@ export default function CaseDetail() {
         )}
 
         {/* Status-specific Messages */}
-        {(case_.status === 'Failed' || case_.status === 'Timeout') && <CaseStatusMessage status={case_.status} onRetry={() => navigate(`/app/cases/${case_.id}/upload`)} caseId={case_.id} caseName={case_.name} />}
+        {(case_.status === 'Failed' || case_.status === 'Timeout') && (
+          <>
+            <CaseStatusMessage
+              status={case_.status}
+              onRetry={() => {
+                const hasPrevious = !!(case_.previous_result_zip_url || case_.result_zip_url || hasSecureResultFile);
+                if (hasPrevious) {
+                  setRetryDialogOpen(true);
+                } else {
+                  navigate(`/app/cases/${case_.id}/upload`);
+                }
+              }}
+              caseId={case_.id}
+              caseName={case_.name}
+            />
+            <RetryAnalysisDialog
+              open={retryDialogOpen}
+              onOpenChange={setRetryDialogOpen}
+              onRetryFromPreviousResults={() => {
+                setRetryDialogOpen(false);
+                navigate(`/app/cases/${case_.id}/upload?addFiles=true`);
+              }}
+              onRetryFromOriginalFiles={() => {
+                setRetryDialogOpen(false);
+                navigate(`/app/cases/${case_.id}/upload`);
+              }}
+            />
+          </>
+        )}
 
         {/* Results Placeholder */}
         <Card>

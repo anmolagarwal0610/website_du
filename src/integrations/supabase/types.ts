@@ -405,6 +405,42 @@ export type Database = {
         }
         Relationships: []
       }
+      result_artifacts: {
+        Row: {
+          case_id: string
+          created_at: string
+          id: string
+          kind: string
+          path: string
+          result_file_id: string
+          sha256: string | null
+          size_bytes: number | null
+          user_id: string
+        }
+        Insert: {
+          case_id: string
+          created_at?: string
+          id?: string
+          kind: string
+          path: string
+          result_file_id: string
+          sha256?: string | null
+          size_bytes?: number | null
+          user_id: string
+        }
+        Update: {
+          case_id?: string
+          created_at?: string
+          id?: string
+          kind?: string
+          path?: string
+          result_file_id?: string
+          sha256?: string | null
+          size_bytes?: number | null
+          user_id?: string
+        }
+        Relationships: []
+      }
       result_files: {
         Row: {
           case_id: string
@@ -696,6 +732,17 @@ export type Database = {
           pages_remaining: number
           tier: Database["public"]["Enums"]["subscription_tier"]
         }[]
+      }
+      handle_result_upload: {
+        Args: {
+          p_artifacts?: Json
+          p_case_id: string
+          p_file_path: string
+          p_file_type?: string
+          p_job_id: string
+          p_user_id: string
+        }
+        Returns: string
       }
       has_role: { Args: { _role: string; _user_id: string }; Returns: boolean }
       lock_job_for_processing: {
