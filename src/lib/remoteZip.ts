@@ -31,8 +31,16 @@ import {
   TextWriter,
   Uint8ArrayWriter,
   configure,
-  type Entry,
 } from "@zip.js/zip.js";
+
+// `Entry` from zip.js is a discriminated union (FileEntry | DirectoryEntry)
+// that hides `getData` behind the file branch. We use a permissive shape
+// because we always check `entry.directory` before reading bytes.
+type AnyEntry = {
+  filename: string;
+  directory: boolean;
+  getData?: (writer: unknown) => Promise<unknown>;
+};
 import JSZip from "jszip";
 
 // Disable web workers inside zip.js — Lovable's Vite setup does not bundle
@@ -68,11 +76,11 @@ function uint8ToBase64(bytes: Uint8Array): string {
 class RemoteZip {
   public files: Record<string, ZipEntryAdapter> = {};
   private reader: ZipReader<unknown>;
-  private entriesByName = new Map<string, Entry>();
+  private entriesByName = new Map<string, AnyEntry>();
   private cache = new Map<string, { bytes: Uint8Array }>();
   private cacheBytes = 0;
 
-  private constructor(reader: ZipReader<unknown>, entries: Entry[]) {
+  private constructor(reader: ZipReader<unknown>, entries: AnyEntry[]) {
     this.reader = reader;
     for (const entry of entries) {
       this.entriesByName.set(entry.filename, entry);
@@ -85,18 +93,18 @@ class RemoteZip {
     // and if the server reports it can't seek, fall back to a streaming reader.
     let reader: ZipReader<unknown>;
     try {
-      reader = new ZipReader(new HttpRangeReader(url, { useRangeHeader: true }));
-      const entries = await reader.getEntries();
+      reader = new ZipReader(new HttpRangeReader(url));
+      const entries = (await reader.getEntries()) as unknown as AnyEntry[];
       return new RemoteZip(reader, entries);
     } catch (rangeErr) {
       console.warn("[RemoteZip] Range read failed, falling back to HttpReader:", rangeErr);
       reader = new ZipReader(new HttpReader(url));
-      const entries = await reader.getEntries();
+      const entries = (await reader.getEntries()) as unknown as AnyEntry[];
       return new RemoteZip(reader, entries);
     }
   }
 
-  private makeAdapter(entry: Entry): ZipEntryAdapter {
+  private makeAdapter(entry: AnyEntry): ZipEntryAdapter {
     return {
       name: entry.filename,
       dir: entry.directory,
@@ -109,7 +117,7 @@ class RemoteZip {
             // Return a fresh ArrayBuffer copy so consumers can transfer/detach safely.
             return bytes.slice().buffer;
           case "blob":
-            return new Blob([bytes]);
+            return new Blob([bytes.slice().buffer]);
           case "base64":
             return uint8ToBase64(bytes);
           case "text":
@@ -120,7 +128,7 @@ class RemoteZip {
     };
   }
 
-  private async getBytes(entry: Entry): Promise<Uint8Array> {
+  private async getBytes(entry: AnyEntry): Promise<Uint8Array> {
     const cached = this.cache.get(entry.filename);
     if (cached) return cached.bytes;
 
