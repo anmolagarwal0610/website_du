@@ -1834,21 +1834,23 @@ export default function CaseAnalysisResults() {
         )}
 
         {/* Person of Interest Raw Data */}
-        <Card className="shadow-lg bg-gradient-to-br from-orange-50 to-amber-50 dark:from-orange-950/30 dark:to-amber-950/30">
-          <CardHeader>
-            <CardTitle className="text-xl flex items-center gap-2">
-              <Download className="h-5 w-5" />
-              {t("analysisResults.poiRawData")}
-            </CardTitle>
-            <p className="text-sm text-muted-foreground">{t("analysisResults.downloadDetailedAnalysis")}</p>
-          </CardHeader>
-          <CardContent>
-            <Button onClick={downloadAllPOIFiles} variant="outline" size="sm" className="w-full sm:w-auto">
-              <Download className="h-4 w-4 mr-2" />
-              {t("analysisResults.downloadAllPOI")} ({analysisData.poiFileCount} files)
-            </Button>
-          </CardContent>
-        </Card>
+        {analysisData.poiFileCount > 0 && (
+          <Card className="shadow-lg bg-gradient-to-br from-orange-50 to-amber-50 dark:from-orange-950/30 dark:to-amber-950/30">
+            <CardHeader>
+              <CardTitle className="text-xl flex items-center gap-2">
+                <Download className="h-5 w-5" />
+                {t("analysisResults.poiRawData")}
+              </CardTitle>
+              <p className="text-sm text-muted-foreground">{t("analysisResults.downloadDetailedAnalysis")}</p>
+            </CardHeader>
+            <CardContent>
+              <Button onClick={downloadAllPOIFiles} variant="outline" size="sm" className="w-full sm:w-auto">
+                <Download className="h-4 w-4 mr-2" />
+                {t("analysisResults.downloadAllPOI")} ({analysisData.poiFileCount} files)
+              </Button>
+            </CardContent>
+          </Card>
+        )}
 
         {/* POI Interactive Visualizations */}
         {analysisData.poiHtmlFiles.length > 0 && (
