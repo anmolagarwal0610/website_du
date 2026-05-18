@@ -371,20 +371,29 @@ async function updateCaseStatus(supabase: any, payload: any) {
       // });
     }
 
-    const { error: eventError } = await supabase
-      .from("events")
-      .insert({
-        case_id: caseId,
-        type: "analysis_ready",
-        payload: { 
-          job_id: payload.job_id, 
-          result_url: payload.url,
-          stage: payload.task // 'initial-parse' or 'final-analysis' or 'parse-statements'
-        }
-      });
-    
-    if (eventError) {
-      console.error("Failed to insert analysis_ready event:", eventError);
+    // Skip inserting an analysis_ready event when the secure-storage RPC
+    // (handle_result_upload) already inserted one. The RPC runs whenever the
+    // backend uploads via the per-artifact secure path and signals that via
+    // `result_file_id`. The legacy `payload.url` path does NOT trigger the
+    // RPC, so we still own the event there.
+    if (!payload.result_file_id) {
+      const { error: eventError } = await supabase
+        .from("events")
+        .insert({
+          case_id: caseId,
+          type: "analysis_ready",
+          payload: { 
+            job_id: payload.job_id, 
+            result_url: payload.url,
+            stage: payload.task // 'initial-parse' or 'final-analysis' or 'parse-statements'
+          }
+        });
+      
+      if (eventError) {
+        console.error("Failed to insert analysis_ready event:", eventError);
+      }
+    } else {
+      console.log(`[Dedup] Skipping analysis_ready insert; RPC already emitted event for job ${payload.job_id}`);
     }
 
   } else if (payload.status === "FAILED") {

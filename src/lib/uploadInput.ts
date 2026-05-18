@@ -20,7 +20,8 @@ export async function uploadInput(
   caseId: string,
   skipFileInsertion: boolean = false,
   passwords?: PasswordEntry[],
-  configFiles?: File[]
+  configFiles?: File[],
+  preExisting?: boolean[]
 ): Promise<{ zipPath: string; signedUrl: string }> {
   const bucket = 'case-files';
   
@@ -48,8 +49,17 @@ export async function uploadInput(
     console.log(`✓ All ${fileBuffers.length} file buffers read successfully`);
     
     // STEP 2: Upload all individual files to storage with sanitized names
+    // IMPORTANT: pre-existing files (reconstructed from a prior result ZIP for
+    // Add-Files re-runs) MUST NOT be re-uploaded — doing so overwrites the
+    // user's original storage object with a backend-parsed copy, breaking the
+    // eye / download buttons. They are still added to the ZIP below so the
+    // backend keeps receiving the full payload.
     console.log('☁️ Uploading files to storage...');
-    const uploadPromises = files.map(async (file) => {
+    const uploadPromises = files.map(async (file, idx) => {
+      if (preExisting?.[idx]) {
+        console.log(`⏭️ Skipping storage upload for pre-existing file ${file.name}`);
+        return null;
+      }
       try {
         const sanitizedName = sanitizeFilename(file.name);
         const objectPath = `${userId}/${caseId}/${sanitizedName}`;
@@ -66,15 +76,18 @@ export async function uploadInput(
       }
     });
 
-    const uploadedFiles = await Promise.all(uploadPromises);
-    console.log(`✓ Uploaded ${files.length} files to storage`);
+    const uploadedFilesRaw = await Promise.all(uploadPromises);
+    const uploadedFiles = uploadedFilesRaw.filter(
+      (f): f is { name: string; path: string } => f !== null
+    );
+    console.log(`✓ Uploaded ${uploadedFiles.length}/${files.length} files to storage`);
     
     // STEP 3: Add file records to case_files table with SANITIZED names (unless skipped)
     if (!skipFileInsertion) {
       try {
-        const fileRecords = uploadedFiles.map((f, index) => ({
-          name: sanitizeFilename(files[index].name),  // Store SANITIZED name for storage access
-          url: f.path
+        const fileRecords = uploadedFiles.map((f) => ({
+          name: sanitizeFilename(f.name),
+          url: f.path,
         }));
 
         console.log(`💾 Inserting ${fileRecords.length} file records into database...`);
