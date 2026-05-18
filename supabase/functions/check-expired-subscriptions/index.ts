@@ -14,6 +14,21 @@ serve(async (req) => {
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+
+    // Restrict to cron / service-role callers. Accept either a configured
+    // CRON_SECRET (preferred for pg_cron) or the service role key itself.
+    const cronSecret = Deno.env.get("CRON_SECRET");
+    const authHeader = req.headers.get("authorization") || "";
+    const validBearer =
+      (cronSecret && authHeader === `Bearer ${cronSecret}`) ||
+      authHeader === `Bearer ${supabaseServiceKey}`;
+    if (!validBearer) {
+      return new Response(
+        JSON.stringify({ error: "Unauthorized" }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
     console.log("=== Check Expired Subscriptions Job Started ===");

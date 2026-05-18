@@ -280,6 +280,19 @@ serve(async (req) => {
   }
 
   try {
+    // Internal-only endpoint: require a valid Authorization bearer matching the
+    // service role key. Internal callers invoke this via supabase.functions.invoke
+    // from a service-role client, which automatically attaches the service-role
+    // JWT, so authorized internal calls continue to work.
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const authHeader = req.headers.get("authorization") || "";
+    if (!serviceRoleKey || authHeader !== `Bearer ${serviceRoleKey}`) {
+      return new Response(
+        JSON.stringify({ error: "Unauthorized" }),
+        { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
     const apiKey = Deno.env.get("RESEND_API_KEY");
     if (!apiKey) {
       throw new Error("RESEND_API_KEY not configured");

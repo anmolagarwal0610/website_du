@@ -86,7 +86,11 @@ Deno.serve(async (req) => {
       .maybeSingle();
 
     // Build injection script: load saved view + disable save in shared mode
-    const viewDataJson = savedView?.view_data ? JSON.stringify(savedView.view_data) : "null";
+    const viewDataJson = savedView?.view_data
+      ? JSON.stringify(savedView.view_data)
+          .replace(/<\/script>/gi, "<\\/script>")
+          .replace(/<!--/g, "<\\!--")
+      : "null";
 
     const injection = `
       <script>
