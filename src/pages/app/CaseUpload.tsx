@@ -601,6 +601,11 @@ export default function CaseUpload() {
         return new File([f.file], cleanName, { type: f.file.type });
       });
 
+      // Parallel flags so uploadInput can skip per-file storage upload for
+      // pre-existing entries (which would otherwise overwrite the user's
+      // original Excel with the backend-parsed copy on Add-Files re-runs).
+      const preExistingFlags: boolean[] = files.map((f) => !!f.isPreExisting);
+
       // Build config files array (ZIP-only, not uploaded individually or inserted into DB)
       const configFiles: File[] = [];
 
@@ -828,6 +833,7 @@ export default function CaseUpload() {
         },
         skipFileInsertion,
         configFiles,
+        preExistingFlags,
       );
 
       // Track page usage ONLY AFTER job successfully started (prevents double-charging on retries)
