@@ -1,65 +1,35 @@
 ## RCA
 
-### Issue 1 — Duplicate "Results Ready" timeline entries
+### How PDFs survive but Excels don't
 
-Every job that finishes inserts **two** `analysis_ready` events ~1 second apart. Verified via `events` table for the current case — each job_id has two rows:
+`CaseUpload.loadPreExistingFiles` only reconstructs **Excel** entries from the prior result ZIP (`raw_transactions_overall_*.xlsx` / `raw_transactions_*.xlsx`). PDFs are **never** added back into the `files` state in Add-Files mode, so PDFs never enter the upload pipeline and their original storage objects in `case-files/<user>/<case>/<pdf>` stay untouched forever. That's why PDFs always preview/download fine.
 
-- One from the DB RPC `handle_result_upload` (migration `20260512105441…`, line 136), payload contains `source: 'handle_result_upload_rpc'`, `result_file_id`, `artifact_count`, etc. Fired when the backend uploads the result via the secure-storage RPC.
-- One from `supabase/functions/job-webhook/index.ts` line 374, payload contains `stage` (the task name). Fired when the backend posts the SUCCEEDED webhook.
+Excels, by contrast, ARE put back into `files` (with `isPreExisting: true`) so they ship in the ZIP to the backend. Before our recent fix, every entry in `files` was also re-uploaded to `case-files/<user>/<case>/<name>` with `upsert: true`, overwriting the user's original Excel object with the backend-parsed `raw_transactions_overall_*.xlsx` blob. The DB `case_files` row kept the original name and URL, so the eye/download buttons silently served the parsed file.
 
-Both code paths are now active for every secure-storage run, so the timeline shows "Results Ready" twice on every successful job (initial and Add-Files re-run alike). The legacy `payload.url` code path (no `result_file_id`) does NOT have the RPC, so it still needs its event.
+### Why it still appears broken after the fix
 
-### Issue 2 — Original Excel replaced after Add-Files re-run (PDFs unaffected)
+The current `uploadInput.ts` already skips per-file storage upload for `preExisting[i] === true`, and `CaseUpload.tsx` does pass `preExistingFlags` end-to-end (verified at lines 596–607, 802–837). So new Add-Files runs from this point forward should NOT overwrite the original.
 
-Confirmed from code:
+However, **the fix only stops future overwrites — it cannot restore originals that were already replaced by earlier Add-Files runs** (the prior content lives only in the user's local upload history, not in our storage). The case the user is currently inspecting (`e8f73bc6-…`) very likely has its Excel objects already replaced from prior runs done before the fix was deployed. That's the most probable reason the issue "still appears".
 
-- `CaseUpload.loadPreExistingFiles` (lines 415–433) seeds `files` state with the parsed `raw_transactions_*.xlsx` extracted from the previous result ZIP, **renamed back to the original base name** via `listPreviousRawEntries` (`displayName = parsed.base`).
-- On Run, the entire `files` array (pre-existing + new) is passed to `uploadInput`, which uploads every file with `upsert: true` to `${userId}/${caseId}/${sanitizedName}` (`uploadInput.ts` line 58).
-- Result: the original Excel object in `case-files` storage is **overwritten** by the backend-parsed raw_transactions copy. The DB `case_files` row still points at the same path, so the eye/download buttons silently serve the parsed version instead of the user's original upload.
-- PDFs are unaffected because PDFs are never extracted into pre-existing files (only `raw_transactions_*.xlsx` are), so they're not in the upload list and the original PDF storage objects remain untouched.
+A second, smaller concern: in `CaseUpload.tsx` line 596 we build `uploadFiles` by wrapping `f.file` in a new `File` with the sanitized name. For pre-existing entries, `f.file` is the parsed `raw_transactions_overall_*.xlsx` blob, not the original — which is correct for the ZIP we ship to the backend. The skip-upload guard in `uploadInput.ts` is therefore the only thing preventing storage overwrite. We should confirm the index alignment is intact (it is: `files.map` → `uploadFiles`, and the same `files.map` → `preExistingFlags`, so indices line up).
 
-The ZIP that ships to the backend still needs to contain the pre-existing raw transactions — the backend uses them to reprocess — so the fix is to keep them in the ZIP **without re-uploading them to per-file storage**.
+## Validation
 
----
+1. Pick a **fresh case** that has never been put through Add-Files. Note the size of the original `<user>/<case>/<excel>.xlsx` storage object.
+2. Open Add-Files, add nothing, hit Run.
+3. After the job finishes, check the same storage object's size + content. With the fix it must be byte-identical to step 1. Without the fix it would be replaced by the much smaller parsed raw_transactions Excel.
+4. Hit the eye + download on that file from CaseDetail — it should be the user's original.
 
-## Plan
+For the **currently broken case** (`e8f73bc6-…`): the originals are already gone in storage from pre-fix runs. We cannot recover them automatically. Options for the user:
+- Accept the loss for that case and rely on the fix going forward.
+- Re-upload the originals manually (we can add a small admin restore flow if needed — out of scope for this plan).
 
-### Fix 1 — Single "Results Ready" event per job
+## Changes proposed
 
-**File:** `supabase/functions/job-webhook/index.ts` (around lines 374–388)
+No code changes. The two existing changes (`uploadInput.ts` skip-upload + `CaseUpload.tsx` `preExistingFlags`) are correct and sufficient for all new runs.
 
-Only insert the webhook-side `analysis_ready` event when the secure-storage RPC did not run, i.e. when `payload.result_file_id` is absent. Concretely, wrap the insert in:
+I'd like to confirm two things before doing anything else:
 
-```ts
-if (!payload.result_file_id) {
-  // legacy URL path — RPC didn't fire, so we own the event
-  await supabase.from("events").insert({ ... });
-}
-```
-
-For initial-parse and parse-statements/final-analysis runs that go through the RPC (the current default), the single RPC-emitted event remains and contains all the same data the UI needs (`stage` is reconstructable from `payload.task`, but the UI only checks `stage === 'initial-parse'` — we'll also add `stage: payload.task` to the RPC event payload from the webhook side by simply continuing to read `payload.task` since the RPC payload already includes `file_type` and `artifact_count`). The UI title helper already falls back to "Results Ready" for any non-initial-parse `analysis_ready`, so no UI change is required for final-analysis/parse-statements. For initial-parse we will pass the task through to the RPC call so the event still distinguishes the HITL stage — verify `handle_result_upload` invocation site already forwards `file_type` such that initial-parse can be detected; if not, extend the RPC payload to include `stage: task` (one-line migration to `jsonb_build_object`). Will inspect the call site first and only add the migration if needed.
-
-### Fix 2 — Preserve original Excel objects on Add-Files re-runs
-
-Goal: pre-existing files must end up inside the ZIP sent to the backend but must **not** overwrite the original storage object.
-
-**Files:**
-- `src/lib/uploadInput.ts`
-- `src/hooks/useStartJob.ts`
-- `src/pages/app/CaseUpload.tsx`
-
-Changes:
-1. Tag pre-existing entries. In `CaseUpload.tsx` already has `FileItem.isPreExisting`. When building `uploadFiles` for `startJobFlow`, pass a parallel `preExistingFlags: boolean[]` (or wrap as `{ file, preExisting }[]`).
-2. Thread the flag through `startJobFlow` → `uploadInput`. Add an optional `preExisting?: boolean[]` parameter to `uploadInput`.
-3. In `uploadInput` STEP 2 (per-file upload loop), skip the `storage.upload` call when `preExisting[i] === true`. Still include the file in the ZIP (STEP 5) so the backend keeps receiving the full payload. Also skip these entries when computing `uploadedFiles` for the (already-skipped) `addFiles` insertion in add-files mode.
-4. No DB changes — `case_files` rows for pre-existing files were never deleted, and the original storage objects remain in place, so the eye/download buttons resolve correctly.
-
-### Out of scope (explicitly not touched)
-
-- `RetryAnalysisDialog`, POI card hiding, cleanup-storage cron, and the artifact-based result flow — all left as-is.
-- No changes to backend worker, since the ZIP it receives is unchanged.
-
-### Validation
-
-- After Fix 1: trigger a parse-statements run and confirm a single `analysis_ready` row per `job_id` in `events` and one "Results Ready" entry in the Timeline.
-- After Fix 2: re-run a case (containing both PDF and Excel originals) via Add-Files without any actual additions; download/preview each original from CaseDetail and CaseAnalysisResults and confirm the Excel is byte-identical to the initial upload.
+1. Is the case you're testing on the same `e8f73bc6-…` one used in the prior RCA, or a fresh case created after the fix shipped?
+2. Do you want me to add an admin/maintenance flow to re-upload originals for cases damaged by pre-fix runs? (Separate task — not in this plan.)
