@@ -86,8 +86,8 @@ export async function uploadInput(
     if (!skipFileInsertion) {
       try {
         const fileRecords = uploadedFiles.map((f) => ({
-          name: f.name ? sanitizeFilename(f.name) : f.name,
-          url: f.path
+          name: sanitizeFilename(f.name),
+          url: f.path,
         }));
 
         console.log(`💾 Inserting ${fileRecords.length} file records into database...`);
