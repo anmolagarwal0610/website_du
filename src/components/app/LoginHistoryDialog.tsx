@@ -46,11 +46,27 @@ function parseDevice(ua: string | null): string {
   return `${browser} · ${os}`;
 }
 
-const dateFormatter = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-  timeZoneName: "short",
-});
+function formatLogDate(iso: string): string {
+  const d = new Date(iso);
+  try {
+    const main = new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(d);
+    const tzPart = new Intl.DateTimeFormat(undefined, {
+      hour: "2-digit",
+      timeZoneName: "short",
+    })
+      .formatToParts(d)
+      .find((p) => p.type === "timeZoneName")?.value;
+    return tzPart ? `${main} ${tzPart}` : main;
+  } catch {
+    return d.toLocaleString();
+  }
+}
 
 export function LoginHistoryDialog({ open, onOpenChange }: Props) {
   const { user } = useAuth();
@@ -117,8 +133,8 @@ export function LoginHistoryDialog({ open, onOpenChange }: Props) {
                         {log.location_granted && log.latitude != null && log.longitude != null ? (
                           <div className="flex items-center gap-2 text-xs">
                             <MapPin className="h-3.5 w-3.5 text-primary shrink-0" />
-                            <a
-                              href={`https://www.google.com/maps/search/?api=1&query=${log.latitude}%2C${log.longitude}`}
+                        <a
+                              href={`https://www.google.com/maps/search/?api=1&query=${Number(log.latitude)},${Number(log.longitude)}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-primary hover:underline"
@@ -135,7 +151,7 @@ export function LoginHistoryDialog({ open, onOpenChange }: Props) {
                       </div>
                       <div className="flex flex-col items-end gap-2 shrink-0">
                         <span className="text-xs text-muted-foreground whitespace-nowrap">
-                          {dateFormatter.format(new Date(log.created_at))}
+                          {formatLogDate(log.created_at)}
                         </span>
                         {log.location_granted ? (
                           <Badge variant="secondary" className="gap-1">
