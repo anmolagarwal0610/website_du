@@ -13,7 +13,8 @@ import { useSubscription, TIER_LIMITS, TIER_LABELS, TIER_PAGES_PER_PERIOD } from
 import { UsageIndicator } from "@/components/app/UsageIndicator";
 import ChangePassword from "@/components/auth/ChangePassword";
 import { format, differenceInDays, differenceInMonths } from "date-fns";
-import { CreditCard, Calendar, FileText, Zap, User, Pencil, Mail, TrendingUp } from "lucide-react";
+import { CreditCard, Calendar, FileText, Zap, User, Pencil, Mail, TrendingUp, History } from "lucide-react";
+import { LoginHistoryDialog } from "@/components/app/LoginHistoryDialog";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -65,6 +66,7 @@ export default function Account() {
   const [phoneNumber, setPhoneNumber] = useState("");
   const [newEmail, setNewEmail] = useState("");
   const [showEmailChange, setShowEmailChange] = useState(false);
+  const [showLoginHistory, setShowLoginHistory] = useState(false);
 
   const { data: profile, isLoading: profileLoading, refetch: refetchProfile } = useQuery({
     queryKey: ["user-profile", user?.id],
@@ -392,6 +394,20 @@ export default function Account() {
         </Card>
 
         <ChangePassword />
+
+        <div className="flex justify-end">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={() => setShowLoginHistory(true)}
+          >
+            <History className="h-4 w-4 mr-2" />
+            View login activity
+          </Button>
+        </div>
+
+        <LoginHistoryDialog open={showLoginHistory} onOpenChange={setShowLoginHistory} />
       </motion.div>
     </motion.div>
   );
