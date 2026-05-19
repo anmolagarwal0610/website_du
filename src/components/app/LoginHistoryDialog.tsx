@@ -1,5 +1,4 @@
 import { useQuery } from "@tanstack/react-query";
-import { format } from "date-fns";
 import {
   Dialog,
   DialogContent,
@@ -46,6 +45,12 @@ function parseDevice(ua: string | null): string {
     /Linux/.test(ua) ? "Linux" : "Unknown OS";
   return `${browser} · ${os}`;
 }
+
+const dateFormatter = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+  timeZoneName: "short",
+});
 
 export function LoginHistoryDialog({ open, onOpenChange }: Props) {
   const { user } = useAuth();
@@ -113,7 +118,7 @@ export function LoginHistoryDialog({ open, onOpenChange }: Props) {
                           <div className="flex items-center gap-2 text-xs">
                             <MapPin className="h-3.5 w-3.5 text-primary shrink-0" />
                             <a
-                              href={`https://www.google.com/maps?q=${log.latitude},${log.longitude}`}
+                              href={`https://www.google.com/maps/search/?api=1&query=${log.latitude}%2C${log.longitude}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-primary hover:underline"
@@ -130,7 +135,7 @@ export function LoginHistoryDialog({ open, onOpenChange }: Props) {
                       </div>
                       <div className="flex flex-col items-end gap-2 shrink-0">
                         <span className="text-xs text-muted-foreground whitespace-nowrap">
-                          {format(new Date(log.created_at), "MMM dd, yyyy · HH:mm")}
+                          {dateFormatter.format(new Date(log.created_at))}
                         </span>
                         {log.location_granted ? (
                           <Badge variant="secondary" className="gap-1">
