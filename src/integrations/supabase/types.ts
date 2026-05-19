@@ -348,6 +348,57 @@ export type Database = {
           },
         ]
       }
+      login_logs: {
+        Row: {
+          accuracy: number | null
+          city: string | null
+          country: string | null
+          created_at: string
+          email: string | null
+          id: string
+          ip_address: string | null
+          latitude: number | null
+          location_error: string | null
+          location_granted: boolean
+          longitude: number | null
+          region: string | null
+          user_agent: string | null
+          user_id: string
+        }
+        Insert: {
+          accuracy?: number | null
+          city?: string | null
+          country?: string | null
+          created_at?: string
+          email?: string | null
+          id?: string
+          ip_address?: string | null
+          latitude?: number | null
+          location_error?: string | null
+          location_granted?: boolean
+          longitude?: number | null
+          region?: string | null
+          user_agent?: string | null
+          user_id: string
+        }
+        Update: {
+          accuracy?: number | null
+          city?: string | null
+          country?: string | null
+          created_at?: string
+          email?: string | null
+          id?: string
+          ip_address?: string | null
+          latitude?: number | null
+          location_error?: string | null
+          location_granted?: boolean
+          longitude?: number | null
+          region?: string | null
+          user_agent?: string | null
+          user_id?: string
+        }
+        Relationships: []
+      }
       profiles: {
         Row: {
           bonus_pages: number
