@@ -55,6 +55,68 @@ export default function SignIn() {
           variant: "destructive"
         });
       } else {
+        // Request browser geolocation, then log the sign-in (best-effort, non-blocking for UX)
+        const logLogin = async (
+          payload: {
+            latitude?: number;
+            longitude?: number;
+            accuracy?: number;
+            locationGranted: boolean;
+            locationError?: string;
+          }
+        ) => {
+          try {
+            await supabase.functions.invoke("log-login", { body: payload });
+          } catch (e) {
+            console.warn("log-login failed", e);
+          }
+        };
+
+        if ("geolocation" in navigator) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            };
+            navigator.geolocation.getCurrentPosition(
+              async (pos) => {
+                await logLogin({
+                  latitude: pos.coords.latitude,
+                  longitude: pos.coords.longitude,
+                  accuracy: pos.coords.accuracy,
+                  locationGranted: true,
+                });
+                done();
+              },
+              async (err) => {
+                if (err.code === err.PERMISSION_DENIED) {
+                  toast({
+                    title: "Location permission denied",
+                    description:
+                      "Sign-in continues without location. You can enable it in your browser settings for added security.",
+                  });
+                }
+                await logLogin({
+                  locationGranted: false,
+                  locationError: err.message || "geolocation_error",
+                });
+                done();
+              },
+              { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
+            );
+            // Hard fallback in case the browser never resolves
+            setTimeout(done, 9000);
+          });
+        } else {
+          await logLogin({
+            locationGranted: false,
+            locationError: "geolocation_unsupported",
+          });
+        }
+
         toast({
           title: t('auth.welcomeBack'),
           description: t('auth.signedInSuccess')
