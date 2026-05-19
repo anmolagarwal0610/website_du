@@ -8,6 +8,7 @@ import { LanguageToggle } from "@/components/ui/language-toggle";
 import { Toaster } from "@/components/ui/toaster";
 import { useAuth } from "@/contexts/AuthContext";
 import { useStaleProcessingWatcher } from "@/hooks/useStaleProcessingWatcher";
+import LocationPermissionBanner from "./LocationPermissionBanner";
 
 export default function AppLayout({
   children
@@ -68,6 +69,7 @@ export default function AppLayout({
             </div>
           </header>
           <main className="flex-1 p-4 md:p-6 w-full">
+            <LocationPermissionBanner />
             {children}
           </main>
         </div>

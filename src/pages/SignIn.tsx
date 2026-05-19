@@ -55,6 +55,19 @@ export default function SignIn() {
           variant: "destructive"
         });
       } else {
+        // Fire-and-forget background log; do not block UX with geolocation prompt
+        supabase.functions
+          .invoke("log-login", {
+            body: { locationGranted: false, locationError: "pending_user_choice" },
+          })
+          .catch((e) => console.warn("log-login failed", e));
+
+        // Signal banner to prompt for location after navigation
+        try {
+          sessionStorage.removeItem("loc-perm-dismissed");
+          sessionStorage.setItem("loc-perm-prompt", "1");
+        } catch {}
+
         toast({
           title: t('auth.welcomeBack'),
           description: t('auth.signedInSuccess')

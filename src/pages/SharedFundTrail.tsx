@@ -151,7 +151,7 @@ export default function SharedFundTrail() {
       <iframe
         srcDoc={htmlContent}
         className="w-full h-screen border-0"
-        sandbox="allow-scripts allow-same-origin"
+        sandbox="allow-scripts"
         title="Shared Fund Trail Analysis"
       />
     </>
