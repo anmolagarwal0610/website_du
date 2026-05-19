@@ -1,35 +1,41 @@
-## RCA
+## Root cause
 
-### How PDFs survive but Excels don't
+The Merge flag/tooltip on the results page is rendered from `cases.merge_config` (see `CaseAnalysisResults.tsx` line 1406 and `CaseDetail.tsx` line 60, both via `src/utils/mergeConfig.ts`). On every Add-Files re-run, `CaseUpload.tsx` rebuilds this JSON from scratch from `files[].mergeParentName` and writes it back — which silently drops the previous merges.
 
-`CaseUpload.loadPreExistingFiles` only reconstructs **Excel** entries from the prior result ZIP (`raw_transactions_overall_*.xlsx` / `raw_transactions_*.xlsx`). PDFs are **never** added back into the `files` state in Add-Files mode, so PDFs never enter the upload pipeline and their original storage objects in `case-files/<user>/<case>/<pdf>` stay untouched forever. That's why PDFs always preview/download fine.
+Why the previous merges aren't in `files[]` during a re-run:
 
-Excels, by contrast, ARE put back into `files` (with `isPreExisting: true`) so they ship in the ZIP to the backend. Before our recent fix, every entry in `files` was also re-uploaded to `case-files/<user>/<case>/<name>` with `upsert: true`, overwriting the user's original Excel object with the backend-parsed `raw_transactions_overall_*.xlsx` blob. The DB `case_files` row kept the original name and URL, so the eye/download buttons silently served the parsed file.
+1. `loadPreExistingFiles` (lines 362–550) only reconstructs `preExistingFiles` from `raw_transactions_*.xlsx` entries inside the result ZIP. For a merged group, the backend produces a single `raw_transactions` artifact under the **primary's** name. The sub-files no longer exist as separate raw artifacts and therefore never appear in `preExistingFiles`.
+2. Lines 484–504 try to re-apply `mergeParentName` by looking up `sub → primary` from the loaded `merge_config`, but since the sub-file rows aren't in `preExistingFiles`, the loop never sets `mergeParentName` for the old merges.
+3. In `handleStartAnalysis`, `primaryToSubs` (lines 640–648) is built strictly from `files[].mergeParentName`, so it contains only the **new** merge the user just created in this re-run.
+4. The persistence branch (lines 699–728) then runs with `primaryToSubs.size > 0`, sets `shouldUpdate = true`, and overwrites `cases.merge_config` with just the new merge. The old merge is gone, so the UI shows no Merge flag on it anymore.
 
-### Why it still appears broken after the fix
+PDFs don't hit this bug because there is no "merge into one file" UI for PDFs — only the Excel re-run path produces nested merges across runs, so only Excel re-runs hit the overwrite.
 
-The current `uploadInput.ts` already skips per-file storage upload for `preExisting[i] === true`, and `CaseUpload.tsx` does pass `preExistingFlags` end-to-end (verified at lines 596–607, 802–837). So new Add-Files runs from this point forward should NOT overwrite the original.
+## Fix
 
-However, **the fix only stops future overwrites — it cannot restore originals that were already replaced by earlier Add-Files runs** (the prior content lives only in the user's local upload history, not in our storage). The case the user is currently inspecting (`e8f73bc6-…`) very likely has its Excel objects already replaced from prior runs done before the fix was deployed. That's the most probable reason the issue "still appears".
+Make the persistence step in `CaseUpload.tsx` an **append/merge** instead of a replace.
 
-A second, smaller concern: in `CaseUpload.tsx` line 596 we build `uploadFiles` by wrapping `f.file` in a new `File` with the sanitized name. For pre-existing entries, `f.file` is the parsed `raw_transactions_overall_*.xlsx` blob, not the original — which is correct for the ZIP we ship to the backend. The skip-upload guard in `uploadInput.ts` is therefore the only thing preventing storage overwrite. We should confirm the index alignment is intact (it is: `files.map` → `uploadFiles`, and the same `files.map` → `preExistingFlags`, so indices line up).
+Steps:
+
+1. Before writing to `cases.merge_config`, read the existing `case_.merge_config` (already available on the loaded case row, no extra fetch needed).
+2. Build a `mergedConfig` by combining:
+  - The previous `merges[]` from DB (as the base), with
+  - The new `primaryToSubs` built from `files[].mergeParentName` (this run's user intent).
+   Combination rules (case-insensitive on sanitized names):
+  - If a `primary` exists in both, union the `sub_files` lists (dedupe).
+  - If a `primary` exists only in DB, keep it as-is.
+  - If a `primary` exists only in the current run, add it.
+  - Honor `userExplicitlyUnmerged`: when the user removes a sub-file or detaches it from its parent in this session (tracked via `originalMergeMap`), drop that sub from the merged result; if a primary ends up with zero sub_files, drop the primary entry too.
+3. Persist `mergedConfig` (or `null` when it becomes empty after unmerges) to `cases.merge_config`.
+4. Also write the **same** `mergedConfig` into the `merge_config.json` file added to `configFiles` (lines 649–663) so the backend ZIP stays consistent with the DB. Keep emitting the file whenever `mergedConfig` has at least one entry, not only when this run produced new merges.
+5. Leave the result-ZIP-reconstruction path (lines 435–505) untouched; the DB is now the durable source of truth and `CaseUpload.tsx` already falls back to it for display.
+
+No schema change. No backend change. No other call sites need updates because every consumer (`CaseDetail`, `CaseAnalysisResults`, `ExcelViewer`, `EditGroupedNamesDialog`) already reads `cases.merge_config` through the helpers in `src/utils/mergeConfig.ts`.
 
 ## Validation
 
-1. Pick a **fresh case** that has never been put through Add-Files. Note the size of the original `<user>/<case>/<excel>.xlsx` storage object.
-2. Open Add-Files, add nothing, hit Run.
-3. After the job finishes, check the same storage object's size + content. With the fix it must be byte-identical to step 1. Without the fix it would be replaced by the much smaller parsed raw_transactions Excel.
-4. Hit the eye + download on that file from CaseDetail — it should be the user's original.
-
-For the **currently broken case** (`e8f73bc6-…`): the originals are already gone in storage from pre-fix runs. We cannot recover them automatically. Options for the user:
-- Accept the loss for that case and rely on the fix going forward.
-- Re-upload the originals manually (we can add a small admin restore flow if needed — out of scope for this plan).
-
-## Changes proposed
-
-No code changes. The two existing changes (`uploadInput.ts` skip-upload + `CaseUpload.tsx` `preExistingFlags`) are correct and sufficient for all new runs.
-
-I'd like to confirm two things before doing anything else:
-
-1. Is the case you're testing on the same `e8f73bc6-…` one used in the prior RCA, or a fresh case created after the fix shipped?
-2. Do you want me to add an admin/maintenance flow to re-upload originals for cases damaged by pre-fix runs? (Separate task — not in this plan.)
+1. Create a case with files A, B, C and merge B into A. Run analysis. Confirm Merge flag on A with tooltip listing B. Inspect `cases.merge_config` — should contain `{primary: A, sub_files: [B]}`.
+2. Add Files: upload D, E and merge E into D. Re-run.
+3. Open Results — both A (with B) and D (with E) must show the Merge flag and correct tooltip.
+4. Check DB: `cases.merge_config.merges` length === 2, both groups intact.
+5. Regression: Add Files again, this time explicitly unmerge B from A (via the uploader UI). Re-run. Confirm A loses the Merge flag, D still has it, DB row reflects only `{primary: D, sub_files: [E]}`.

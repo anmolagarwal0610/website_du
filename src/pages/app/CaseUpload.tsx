@@ -646,20 +646,60 @@ export default function CaseUpload() {
           primaryToSubs.get(primary)!.push(sub);
         }
       }
-      // Build merge config (also persisted to cases.merge_config below)
-      const mergeConfigJson = primaryToSubs.size > 0
+
+      // Merge with the previously-persisted cases.merge_config so prior merges
+      // (whose sub-files no longer surface as separate raw artifacts after an
+      // earlier analysis) are not silently wiped on Add-Files re-runs.
+      // Rules: union sub_files per primary; honor explicit unmerges captured
+      // in originalMergeMap; case-insensitive on sanitized filenames.
+      const combinedPrimaryToSubs = new Map<string, Set<string>>();
+      const existingMergeConfig = (case_ as any)?.merge_config as
+        | { merges?: Array<{ primary: string; sub_files: string[] }> }
+        | null
+        | undefined;
+      if (existingMergeConfig && Array.isArray(existingMergeConfig.merges)) {
+        for (const m of existingMergeConfig.merges) {
+          const primary = sanitizeFilename(m.primary);
+          if (!combinedPrimaryToSubs.has(primary)) combinedPrimaryToSubs.set(primary, new Set());
+          for (const sub of m.sub_files || []) {
+            combinedPrimaryToSubs.get(primary)!.add(sanitizeFilename(sub));
+          }
+        }
+      }
+      // Layer the current run's merges on top.
+      for (const [primary, subs] of primaryToSubs.entries()) {
+        if (!combinedPrimaryToSubs.has(primary)) combinedPrimaryToSubs.set(primary, new Set());
+        for (const sub of subs) combinedPrimaryToSubs.get(primary)!.add(sub);
+      }
+      // Honor user-initiated unmerges from this session (only applies to
+      // sub-files that were rehydrated into files[] — pre-existing merges
+      // whose sub-files aren't surfaced are preserved as-is).
+      for (const [subName, parentName] of Object.entries(originalMergeMap)) {
+        const stillPresent = files.find((f) => f.name === subName);
+        const unmerged = !stillPresent || stillPresent.mergeParentName !== parentName;
+        if (unmerged) {
+          const primarySan = sanitizeFilename(parentName);
+          const subSan = sanitizeFilename(subName);
+          combinedPrimaryToSubs.get(primarySan)?.delete(subSan);
+          if (combinedPrimaryToSubs.get(primarySan)?.size === 0) {
+            combinedPrimaryToSubs.delete(primarySan);
+          }
+        }
+      }
+
+      const mergeConfigJson = combinedPrimaryToSubs.size > 0
         ? {
-            merges: Array.from(primaryToSubs.entries()).map(([primary, sub_files]) => ({
+            merges: Array.from(combinedPrimaryToSubs.entries()).map(([primary, subs]) => ({
               primary,
-              sub_files,
+              sub_files: Array.from(subs),
             })),
           }
         : null;
-      if (primaryToSubs.size > 0) {
+      if (mergeConfigJson) {
         const mergesBlob = new Blob([JSON.stringify(mergeConfigJson, null, 2)], { type: 'application/json' });
         const mergesFile = new File([mergesBlob], 'merge_config.json', { type: 'application/json' });
         configFiles.push(mergesFile);
-        console.log(`📋 Including merge_config.json with ${primaryToSubs.size} primary file(s)`);
+        console.log(`📋 Including merge_config.json with ${combinedPrimaryToSubs.size} primary file(s) (run=${primaryToSubs.size}, prior=${existingMergeConfig?.merges?.length ?? 0})`);
       }
 
       // Build timeline_config.json from master + per-file selections.
@@ -690,39 +730,14 @@ export default function CaseUpload() {
         }
       }
 
-      // Persist merge hierarchy to the case row so view pages can render it.
-      // Important: do NOT silently wipe an existing merge_config when in Add
-      // Files mode and the result ZIP didn't contain merge_config.json (so we
-      // had nothing to reconstruct). We only overwrite if (a) we are creating
-      // new merges, or (b) the user explicitly unmerged a previously-merged
-      // file in this session.
+      // Persist the merged (prior + new) hierarchy back to the case row so
+      // view pages render every merge group across re-runs.
       try {
-        const userExplicitlyUnmerged =
-          isAddFilesMode &&
-          Object.entries(originalMergeMap).some(([subName, parentName]) => {
-            const stillPresent = files.find((f) => f.name === subName);
-            // If the file is still listed but no longer points at its parent,
-            // the user has unmerged it. (If the file was removed entirely,
-            // we treat that as user intent too.)
-            if (!stillPresent) return true;
-            return stillPresent.mergeParentName !== parentName;
-          });
-
-        const shouldUpdate =
-          primaryToSubs.size > 0 ||
-          !isAddFilesMode ||
-          userExplicitlyUnmerged ||
-          !(case_ as any)?.merge_config;
-
-        if (shouldUpdate) {
-          const { error: mcErr } = await supabase
-            .from("cases")
-            .update({ merge_config: mergeConfigJson as any })
-            .eq("id", case_.id);
-          if (mcErr) console.error("Failed to persist merge_config:", mcErr);
-        } else {
-          console.log("📋 Preserving existing cases.merge_config (no user changes detected)");
-        }
+        const { error: mcErr } = await supabase
+          .from("cases")
+          .update({ merge_config: mergeConfigJson as any })
+          .eq("id", case_.id);
+        if (mcErr) console.error("Failed to persist merge_config:", mcErr);
       } catch (e) {
         console.error("merge_config persistence error:", e);
       }
