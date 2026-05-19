@@ -8,7 +8,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/contexts/AuthContext";
 import { MapPin, Monitor, Globe, ShieldCheck, ShieldOff } from "lucide-react";
@@ -77,7 +76,7 @@ export function LoginHistoryDialog({ open, onOpenChange }: Props) {
           </DialogDescription>
         </DialogHeader>
 
-        <ScrollArea className="max-h-[60vh] pr-3">
+        <div className="max-h-[60vh] overflow-y-auto pr-3">
           {isLoading ? (
             <div className="py-8 text-center text-sm text-muted-foreground">
               Loading login history…
@@ -151,7 +150,7 @@ export function LoginHistoryDialog({ open, onOpenChange }: Props) {
               })}
             </ul>
           )}
-        </ScrollArea>
+        </div>
       </DialogContent>
     </Dialog>
   );
