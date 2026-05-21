@@ -15,10 +15,13 @@ interface NotificationItem {
   colorHex?: string;
   createdAt: string;
   read: boolean;
+  /** Signature used to dedupe across reloads (caseId + updated_at). */
+  sig?: string;
 }
 
 const MAX_NOTIFICATIONS = 50;
 const storageKey = (uid: string) => `notifications:${uid}`;
+const lastSeenKey = (uid: string) => `notifications:lastSeen:${uid}`;
 
 function readStored(uid: string): NotificationItem[] {
   try {
@@ -57,8 +60,8 @@ export default function NotificationBell() {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<NotificationItem[]>([]);
-  const seenStatusRef = useRef<Map<string, string>>(new Map());
-  const seededRef = useRef(false);
+  const notifiedSigsRef = useRef<Set<string>>(new Set());
+  const bootstrappedRef = useRef<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   // Init audio
@@ -72,9 +75,15 @@ export default function NotificationBell() {
   useEffect(() => {
     if (!user?.id) {
       setItems([]);
+      notifiedSigsRef.current = new Set();
+      bootstrappedRef.current = null;
       return;
     }
-    setItems(readStored(user.id));
+    const stored = readStored(user.id);
+    setItems(stored);
+    notifiedSigsRef.current = new Set(
+      stored.map((i) => i.sig).filter((s): s is string => !!s)
+    );
   }, [user?.id]);
 
   // Cross-tab sync
@@ -89,54 +98,84 @@ export default function NotificationBell() {
     return () => window.removeEventListener("storage", onStorage);
   }, [user?.id]);
 
-  // Seed previous statuses so existing Ready cases don't fire on first load
-  useEffect(() => {
-    if (!user?.id || seededRef.current) return;
-    seededRef.current = true;
-    getCases()
-      .then((cases) => {
-        const map = new Map<string, string>();
-        cases.forEach((c) => map.set(c.id, c.status));
-        seenStatusRef.current = map;
-      })
-      .catch(() => {
-        /* ignore */
-      });
-  }, [user?.id]);
-
   const addNotification = useCallback(
-    (c: CaseRecord) => {
+    (c: CaseRecord, opts?: { silent?: boolean }) => {
       if (!user?.id) return;
+      const sig = `${c.id}:${c.updated_at}`;
+      if (notifiedSigsRef.current.has(sig)) return;
+      notifiedSigsRef.current.add(sig);
       const item: NotificationItem = {
-        id: `${c.id}-${Date.now()}`,
+        id: `${c.id}-${c.updated_at}-${Date.now()}`,
         caseId: c.id,
         caseName: c.name,
         colorHex: c.color_hex,
-        createdAt: new Date().toISOString(),
+        createdAt: c.updated_at || new Date().toISOString(),
         read: false,
+        sig,
       };
       setItems((prev) => {
         const next = [item, ...prev].slice(0, MAX_NOTIFICATIONS);
         writeStored(user.id, next);
         return next;
       });
-      // Play sound (best-effort)
       try {
-        const a = audioRef.current;
-        if (a) {
-          a.currentTime = 0;
-          void a.play().catch(() => {});
-        }
+        localStorage.setItem(lastSeenKey(user.id), new Date().toISOString());
       } catch {
         /* ignore */
+      }
+      if (!opts?.silent) {
+        try {
+          const a = audioRef.current;
+          if (a) {
+            a.currentTime = 0;
+            void a.play().catch(() => {});
+          }
+        } catch {
+          /* ignore */
+        }
       }
     },
     [user?.id]
   );
 
-  // Realtime subscribe to cases UPDATE
+  // Backfill missed Ready transitions on mount/login, then subscribe to realtime
   useEffect(() => {
     if (!user?.id) return;
+    const uid = user.id;
+
+    // Backfill: any Ready cases updated since last seen become notifications.
+    if (bootstrappedRef.current !== uid) {
+      bootstrappedRef.current = uid;
+      let lastSeen = 0;
+      try {
+        const raw = localStorage.getItem(lastSeenKey(uid));
+        if (raw) lastSeen = new Date(raw).getTime();
+      } catch { /* ignore */ }
+      getCases()
+        .then((cases) => {
+          const ready = cases
+            .filter((c) => c.status === "Ready" && c.creator_id === uid)
+            .filter((c) => {
+              const t = c.updated_at ? new Date(c.updated_at).getTime() : 0;
+              // On very first run (no lastSeen), don't spam: seed sigs as already-notified.
+              if (!lastSeen) {
+                notifiedSigsRef.current.add(`${c.id}:${c.updated_at}`);
+                return false;
+              }
+              return t > lastSeen;
+            })
+            .sort((a, b) =>
+              new Date(a.updated_at).getTime() - new Date(b.updated_at).getTime()
+            );
+          ready.forEach((c) => addNotification(c, { silent: true }));
+          // Mark lastSeen now so we don't backfill the same items again.
+          try {
+            localStorage.setItem(lastSeenKey(uid), new Date().toISOString());
+          } catch { /* ignore */ }
+        })
+        .catch(() => { /* ignore */ });
+    }
+
     const channel = supabase
       .channel("notif-case-updates")
       .on(
@@ -144,10 +183,8 @@ export default function NotificationBell() {
         { event: "UPDATE", schema: "public", table: "cases" },
         (payload) => {
           const next = payload.new as CaseRecord;
-          if (!next || next.creator_id !== user.id) return;
-          const prevStatus = seenStatusRef.current.get(next.id);
-          seenStatusRef.current.set(next.id, next.status);
-          if (next.status === "Ready" && prevStatus && prevStatus !== "Ready") {
+          if (!next || next.creator_id !== uid) return;
+          if (next.status === "Ready") {
             addNotification(next);
           }
         }
