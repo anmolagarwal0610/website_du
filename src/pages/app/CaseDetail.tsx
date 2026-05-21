@@ -696,7 +696,7 @@ export default function CaseDetail() {
             <CardTitle>{t('caseDetail.analysisResultsHeading')}</CardTitle>
           </CardHeader>
           <CardContent>
-            {case_.status === 'Ready' ? <div className="text-center py-8">
+            {(case_.status === 'Ready' || (case_.status === 'Archived' && hasResults)) ? <div className="text-center py-8">
                 <CheckCircle className="h-12 w-12 mx-auto mb-3 text-success" />
                 <p className="font-medium mb-2">{t('caseDetail.analysisComplete')}</p>
                 <p className="text-sm text-muted-foreground mb-4">

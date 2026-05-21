@@ -391,7 +391,7 @@ export default function CaseAnalysisResults() {
       }
       return loadAnalysisFiles(zipData, files);
     },
-    enabled: !!id && (case_?.status === "Ready" || ((case_?.status === "Failed" || case_?.status === "Timeout") && (!!case_?.previous_result_zip_url || hasSecureResultFile))) && !resultStatusLoading && hasAnyResults,
+    enabled: !!id && (case_?.status === "Ready" || case_?.status === "Archived" || ((case_?.status === "Failed" || case_?.status === "Timeout") && (!!case_?.previous_result_zip_url || hasSecureResultFile))) && !resultStatusLoading && hasAnyResults,
     staleTime: 30 * 60 * 1000, // 30 minutes - cache parsed results
     gcTime: 60 * 60 * 1000, // 1 hour
     retry: 1, // Only retry once to avoid long waits
@@ -1348,7 +1348,7 @@ export default function CaseAnalysisResults() {
     );
   }
 
-  if (!case_ || (case_.status !== "Ready" && case_.status !== "Failed" && case_.status !== "Timeout")) {
+  if (!case_ || (case_.status !== "Ready" && case_.status !== "Archived" && case_.status !== "Failed" && case_.status !== "Timeout")) {
     return (
       <div className="container mx-auto p-6 space-y-6">
         <div className="flex items-center gap-4">

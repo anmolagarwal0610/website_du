@@ -5,6 +5,7 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import AppSidebar from "./AppSidebar";
 import AvatarMenu from "./AvatarMenu";
 import { LanguageToggle } from "@/components/ui/language-toggle";
+import NotificationBell from "./NotificationBell";
 import { Toaster } from "@/components/ui/toaster";
 import { useAuth } from "@/contexts/AuthContext";
 import { useStaleProcessingWatcher } from "@/hooks/useStaleProcessingWatcher";
@@ -64,6 +65,7 @@ export default function AppLayout({
               </div>
             </div>
             <div className="flex items-center gap-1">
+              <NotificationBell />
               <LanguageToggle />
               <AvatarMenu />
             </div>
