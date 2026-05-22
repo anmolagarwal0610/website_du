@@ -1001,13 +1001,25 @@ export default function CaseAnalysisResults() {
       );
 
       // PARALLEL extraction of all sankey HTML files
-      // Helper to normalize strings (needed for pre-indexing)
-      const normalizeForSankey = (str: string) => {
-        const cleanExt = str
-          .replace(/\.csv\.xlsx$/, "")
-          .replace(/\.xlsx$/, "")
-          .replace(/\.pdf$/, "");
+      // Canonical key: strip one trailing known extension, lowercase, drop
+      // all non-alphanumerics. Used for raw / summary / sankey lookups so
+      // sanitization differences (spaces vs `_`, parens, dots) don't break
+      // matching between DB-stored filenames and backend-generated artifact
+      // names.
+      const canonicalKey = (str: string) => {
+        const cleanExt = str.replace(/\.(pdf|xlsx?|csv)$/i, "");
         return cleanExt.toLowerCase().replace(/[^a-z0-9]/g, "");
+      };
+      // Length-tolerant fallback: if either side is a prefix of the other and
+      // the shorter side is reasonably long, accept the match. Recovers
+      // artifacts whose names the backend truncates to fit the 255-char
+      // filesystem limit.
+      const PREFIX_MIN = 32;
+      const prefixMatch = (a: string, b: string) => {
+        if (!a || !b) return false;
+        const shorter = a.length <= b.length ? a : b;
+        const longer = a.length <= b.length ? b : a;
+        return shorter.length >= PREFIX_MIN && longer.startsWith(shorter);
       };
 
       const sankeyResults = await Promise.all(
@@ -1018,13 +1030,11 @@ export default function CaseAnalysisResults() {
           const htmlContent = await file.async("text");
           // Extract original filename from sankey_*.html
           // e.g., "poi_flows_per_file_sankeys/sankey_AGARWAL_BROTHERS.xlsx.html" -> "AGARWAL_BROTHERS"
-          const key = sankeyPath
+          const rawKey = sankeyPath
             .replace(sankeyFolderPrefix, "")
-            .replace("sankey_", "")
-            .replace(".html", "")
-            .replace(/\.(xlsx|pdf|csv)$/i, "");
-
-          return { key, content: htmlContent };
+            .replace(/^sankey_/, "")
+            .replace(/\.html$/i, "");
+          return { key: rawKey, content: htmlContent };
         }),
       );
 
@@ -1034,10 +1044,10 @@ export default function CaseAnalysisResults() {
       });
       console.log("[Analysis] ✓ Loaded", sankeyPerFileMap.size, "sankey files");
 
-      // Build normalized lookup index for O(1) matching
+      // Build canonical lookup index for O(1) matching
       const normalizedSankeyIndex = new Map<string, string>();
       for (const key of sankeyPerFileMap.keys()) {
-        normalizedSankeyIndex.set(normalizeForSankey(key), key);
+        normalizedSankeyIndex.set(canonicalKey(key), key);
       }
 
       // Process POI HTML files
