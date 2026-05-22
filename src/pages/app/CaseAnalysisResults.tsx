@@ -1001,13 +1001,25 @@ export default function CaseAnalysisResults() {
       );
 
       // PARALLEL extraction of all sankey HTML files
-      // Helper to normalize strings (needed for pre-indexing)
-      const normalizeForSankey = (str: string) => {
-        const cleanExt = str
-          .replace(/\.csv\.xlsx$/, "")
-          .replace(/\.xlsx$/, "")
-          .replace(/\.pdf$/, "");
+      // Canonical key: strip one trailing known extension, lowercase, drop
+      // all non-alphanumerics. Used for raw / summary / sankey lookups so
+      // sanitization differences (spaces vs `_`, parens, dots) don't break
+      // matching between DB-stored filenames and backend-generated artifact
+      // names.
+      const canonicalKey = (str: string) => {
+        const cleanExt = str.replace(/\.(pdf|xlsx?|csv)$/i, "");
         return cleanExt.toLowerCase().replace(/[^a-z0-9]/g, "");
+      };
+      // Length-tolerant fallback: if either side is a prefix of the other and
+      // the shorter side is reasonably long, accept the match. Recovers
+      // artifacts whose names the backend truncates to fit the 255-char
+      // filesystem limit.
+      const PREFIX_MIN = 32;
+      const prefixMatch = (a: string, b: string) => {
+        if (!a || !b) return false;
+        const shorter = a.length <= b.length ? a : b;
+        const longer = a.length <= b.length ? b : a;
+        return shorter.length >= PREFIX_MIN && longer.startsWith(shorter);
       };
 
       const sankeyResults = await Promise.all(
@@ -1018,13 +1030,11 @@ export default function CaseAnalysisResults() {
           const htmlContent = await file.async("text");
           // Extract original filename from sankey_*.html
           // e.g., "poi_flows_per_file_sankeys/sankey_AGARWAL_BROTHERS.xlsx.html" -> "AGARWAL_BROTHERS"
-          const key = sankeyPath
+          const rawKey = sankeyPath
             .replace(sankeyFolderPrefix, "")
-            .replace("sankey_", "")
-            .replace(".html", "")
-            .replace(/\.(xlsx|pdf|csv)$/i, "");
-
-          return { key, content: htmlContent };
+            .replace(/^sankey_/, "")
+            .replace(/\.html$/i, "");
+          return { key: rawKey, content: htmlContent };
         }),
       );
 
@@ -1034,10 +1044,10 @@ export default function CaseAnalysisResults() {
       });
       console.log("[Analysis] ✓ Loaded", sankeyPerFileMap.size, "sankey files");
 
-      // Build normalized lookup index for O(1) matching
+      // Build canonical lookup index for O(1) matching
       const normalizedSankeyIndex = new Map<string, string>();
       for (const key of sankeyPerFileMap.keys()) {
-        normalizedSankeyIndex.set(normalizeForSankey(key), key);
+        normalizedSankeyIndex.set(canonicalKey(key), key);
       }
 
       // Process POI HTML files
@@ -1088,19 +1098,38 @@ export default function CaseAnalysisResults() {
 
       const analysisFileNames = Object.keys(zipData.files);
 
-      // Helper to normalize strings: remove extension, lowercase, remove non-alphanumerics
-      const normalizeString = (str: string) => {
-        // Remove known extensions first to avoid keeping "csv" or "xlsx" in the comparison string
-        const cleanExt = str
-          .replace(/\.csv\.xlsx$/, "")
-          .replace(/\.xlsx$/, "")
-          .replace(/\.pdf$/, "");
-        // Remove all non-alphanumeric characters (spaces, underscores, dashes, dots) and lowercase
-        return cleanExt.toLowerCase().replace(/[^a-z0-9]/g, "");
+      // Pre-index raw / summary zip entries by canonical key for O(1) lookup
+      // (and to support a prefix fallback when backend truncates names).
+      type IndexedEntry = { zipName: string; canon: string };
+      const indexByPrefix = (prefix: string): IndexedEntry[] =>
+        analysisFileNames
+          .filter((n) => n.startsWith(prefix) && /\.xlsx$/i.test(n))
+          .map((zipName) => {
+            const base = zipName.replace(prefix, "").replace(/\.xlsx$/i, "");
+            return { zipName, canon: canonicalKey(base) };
+          });
+      const rawIndex = indexByPrefix("raw_transactions_");
+      const summaryIndex = indexByPrefix("summary_");
+
+      const findInIndex = (idx: IndexedEntry[], target: string) => {
+        const exact = idx.find((e) => e.canon === target);
+        if (exact) return exact.zipName;
+        // Prefix fallback for truncated names — pick longest common prefix
+        // to keep selection deterministic when multiple candidates match.
+        let best: IndexedEntry | null = null;
+        for (const e of idx) {
+          if (prefixMatch(e.canon, target)) {
+            const shorterLen = Math.min(e.canon.length, target.length);
+            if (!best || shorterLen > Math.min(best.canon.length, target.length)) {
+              best = e;
+            }
+          }
+        }
+        return best ? best.zipName : null;
       };
 
       for (const originalFile of originalFiles) {
-        const originalNormalized = normalizeString(originalFile.file_name);
+        const originalCanon = canonicalKey(originalFile.file_name);
         // Also create a version with underscores for sankey matching
         const originalWithUnderscores = originalFile.file_name
           .replace(/\.pdf$/i, "")
@@ -1108,31 +1137,12 @@ export default function CaseAnalysisResults() {
           .replace(/\.csv$/i, "")
           .replace(/\s+/g, "_");
 
-        // Extract base filename without extension for exact matching
-        // Backend creates: raw_transactions_{base}.xlsx and summary_{base}.xlsx
+        // Extract base filename without extension (kept for sankey fallback below)
         const originalBaseName = originalFile.file_name.replace(/\.(pdf|csv|xlsx?)$/i, "");
 
-        // Find Raw Transactions (Pattern: raw_transactions_[base].xlsx) - EXACT MATCH ONLY
-        const rawTransactionsFile = analysisFileNames.find((zipFileName) => {
-          if (!zipFileName.startsWith("raw_transactions_")) return false;
-
-          // Extract base name: "raw_transactions_SHIVAM_AGARWAL_2024-25.xlsx" -> "SHIVAM_AGARWAL_2024-25"
-          const zipBaseName = zipFileName.replace("raw_transactions_", "").replace(/\.xlsx$/i, "");
-
-          // Exact case-insensitive match
-          return zipBaseName.toLowerCase() === originalBaseName.toLowerCase();
-        });
-
-        // Find Summary (Pattern: summary_[base].xlsx) - EXACT MATCH ONLY
-        const summaryFile = analysisFileNames.find((zipFileName) => {
-          if (!zipFileName.startsWith("summary_")) return false;
-
-          // Extract base name: "summary_SHIVAM_AGARWAL_2024-25.xlsx" -> "SHIVAM_AGARWAL_2024-25"
-          const zipBaseName = zipFileName.replace("summary_", "").replace(/\.xlsx$/i, "");
-
-          // Exact case-insensitive match
-          return zipBaseName.toLowerCase() === originalBaseName.toLowerCase();
-        });
+        // Find Raw Transactions and Summary via canonical key + truncation fallback
+        const rawTransactionsFile = findInIndex(rawIndex, originalCanon);
+        const summaryFile = findInIndex(summaryIndex, originalCanon);
 
         // Find Sankey HTML for this file from sankeyPerFileMap
         // Sankey files are named: sankey_[filename_with_underscores].html
@@ -1145,11 +1155,36 @@ export default function CaseAnalysisResults() {
           // Try with original base name (handles case differences)
           sankeyHtml = sankeyPerFileMap.get(originalBaseName)!;
         } else {
-          // O(1) lookup using pre-indexed normalized map
-          const matchedKey = normalizedSankeyIndex.get(normalizeForSankey(originalFile.file_name));
+          // O(1) canonical-key lookup
+          let matchedKey = normalizedSankeyIndex.get(originalCanon);
+          // Prefix fallback for truncated sankey names
+          if (!matchedKey) {
+            let best: string | null = null;
+            for (const [canon, key] of normalizedSankeyIndex.entries()) {
+              if (prefixMatch(canon, originalCanon)) {
+                const shorterLen = Math.min(canon.length, originalCanon.length);
+                if (!best || shorterLen > Math.min(canonicalKey(best).length, originalCanon.length)) {
+                  best = key;
+                }
+              }
+            }
+            matchedKey = best ?? undefined;
+          }
           if (matchedKey) {
             sankeyHtml = sankeyPerFileMap.get(matchedKey)!;
           }
+        }
+
+        // Dev-only diagnostic: warn once when a row has no artifacts at all
+        if (!rawTransactionsFile && !summaryFile && !sankeyHtml) {
+          console.warn(
+            "[Analysis] No artifacts matched for",
+            originalFile.file_name,
+            "canon=",
+            originalCanon,
+            "sample zip entries=",
+            analysisFileNames.slice(0, 5),
+          );
         }
 
         parsedData.fileSummaries.push({
