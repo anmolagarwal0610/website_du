@@ -61,7 +61,6 @@ export default function NotificationBell() {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<NotificationItem[]>([]);
   const notifiedSigsRef = useRef<Set<string>>(new Set());
-  const bootstrappedRef = useRef<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   // Init audio
@@ -76,13 +75,13 @@ export default function NotificationBell() {
     if (!user?.id) {
       setItems([]);
       notifiedSigsRef.current = new Set();
-      bootstrappedRef.current = null;
       return;
     }
     const stored = readStored(user.id);
     setItems(stored);
+    // Seed dedupe only from sigs we've previously persisted as notifications.
     notifiedSigsRef.current = new Set(
-      stored.map((i) => i.sig).filter((s): s is string => !!s)
+      stored.map((i) => i.sig).filter((s): s is string => !!s),
     );
   }, [user?.id]);
 
@@ -138,60 +137,138 @@ export default function NotificationBell() {
     [user?.id]
   );
 
-  // Backfill missed Ready transitions on mount/login, then subscribe to realtime
+  // Realtime + polling + login-time backfill
   useEffect(() => {
     if (!user?.id) return;
     const uid = user.id;
 
-    // Backfill: any Ready cases updated since last seen become notifications.
-    if (bootstrappedRef.current !== uid) {
-      bootstrappedRef.current = uid;
-      let lastSeen = 0;
+    let cancelled = false;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let backoff = 1000;
+
+    const readLastSeen = (): number => {
       try {
         const raw = localStorage.getItem(lastSeenKey(uid));
-        if (raw) lastSeen = new Date(raw).getTime();
+        return raw ? new Date(raw).getTime() : 0;
+      } catch {
+        return 0;
+      }
+    };
+    const writeLastSeen = () => {
+      try {
+        localStorage.setItem(lastSeenKey(uid), new Date().toISOString());
       } catch { /* ignore */ }
-      getCases()
-        .then((cases) => {
-          const ready = cases
-            .filter((c) => c.status === "Ready" && c.creator_id === uid)
-            .filter((c) => {
-              const t = c.updated_at ? new Date(c.updated_at).getTime() : 0;
-              // On very first run (no lastSeen), don't spam: seed sigs as already-notified.
-              if (!lastSeen) {
-                notifiedSigsRef.current.add(`${c.id}:${c.updated_at}`);
-                return false;
-              }
-              return t > lastSeen;
-            })
-            .sort((a, b) =>
-              new Date(a.updated_at).getTime() - new Date(b.updated_at).getTime()
-            );
-          ready.forEach((c) => addNotification(c, { silent: true }));
-          // Mark lastSeen now so we don't backfill the same items again.
-          try {
-            localStorage.setItem(lastSeenKey(uid), new Date().toISOString());
-          } catch { /* ignore */ }
-        })
-        .catch(() => { /* ignore */ });
-    }
+    };
 
-    const channel = supabase
-      .channel("notif-case-updates")
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "cases" },
-        (payload) => {
-          const next = payload.new as CaseRecord;
-          if (!next || next.creator_id !== uid) return;
-          if (next.status === "Ready") {
-            addNotification(next);
+    const catchUp = async (opts?: { silent?: boolean; seedOnly?: boolean }) => {
+      try {
+        const cases = await getCases();
+        const lastSeen = readLastSeen();
+        const ready = cases
+          .filter((c) => c.status === "Ready" && c.creator_id === uid)
+          .sort(
+            (a, b) =>
+              new Date(a.updated_at).getTime() -
+              new Date(b.updated_at).getTime(),
+          );
+
+        if (opts?.seedOnly) {
+          // First-ever run: don't spam. Just seed sigs so future updates fire.
+          for (const c of ready) {
+            notifiedSigsRef.current.add(`${c.id}:${c.updated_at}`);
+          }
+          writeLastSeen();
+          return;
+        }
+
+        for (const c of ready) {
+          const t = c.updated_at ? new Date(c.updated_at).getTime() : 0;
+          if (t > lastSeen) {
+            addNotification(c, { silent: opts?.silent });
           }
         }
-      )
-      .subscribe();
+        writeLastSeen();
+      } catch {
+        /* ignore */
+      }
+    };
+
+    // Initial backfill — silent if this is the very first run on this device.
+    const firstRun = readLastSeen() === 0;
+    if (firstRun) {
+      void catchUp({ seedOnly: true });
+    } else {
+      void catchUp({ silent: true });
+    }
+
+    const subscribe = () => {
+      // Unique channel per attempt to avoid stale-channel collisions.
+      const name = `notif-case-updates-${uid}-${Date.now()}`;
+      channel = supabase
+        .channel(name)
+        .on(
+          "postgres_changes",
+          { event: "UPDATE", schema: "public", table: "cases" },
+          (payload) => {
+            const next = payload.new as CaseRecord;
+            if (!next || next.creator_id !== uid) return;
+            if (next.status === "Ready") {
+              addNotification(next);
+            }
+          },
+        )
+        .subscribe((status) => {
+          if (cancelled) return;
+          if (status === "SUBSCRIBED") {
+            backoff = 1000;
+            // Catch up on anything missed during the gap.
+            void catchUp({ silent: true });
+          } else if (
+            status === "CHANNEL_ERROR" ||
+            status === "TIMED_OUT" ||
+            status === "CLOSED"
+          ) {
+            if (channel) {
+              try {
+                supabase.removeChannel(channel);
+              } catch { /* ignore */ }
+              channel = null;
+            }
+            const delay = Math.min(backoff, 10000);
+            backoff = Math.min(backoff * 2, 10000);
+            reconnectTimer = setTimeout(() => {
+              if (!cancelled) subscribe();
+            }, delay);
+          }
+        });
+    };
+    subscribe();
+
+    // Polling fallback — every 30s while tab is open.
+    pollTimer = setInterval(() => {
+      void catchUp({ silent: false });
+    }, 30000);
+
+    // On tab focus, do an immediate catch-up.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void catchUp({ silent: false });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
     return () => {
-      supabase.removeChannel(channel);
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      if (channel) {
+        try {
+          supabase.removeChannel(channel);
+        } catch { /* ignore */ }
+      }
     };
   }, [user?.id, addNotification]);
 

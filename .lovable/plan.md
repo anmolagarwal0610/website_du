@@ -1,57 +1,61 @@
+## 1) Restore the X (remove) button for previously uploaded files
 
-## 1) Notification bell in app header
+**Why it disappeared**: `src/pages/app/CaseUpload.tsx` (lines 1097–1101) passes `lockedFileNames` to `FileUploader` containing every pre-existing file. `FileUploader.tsx` hides the X button and Unmerge button for any file in that set (lines 600–625). The lock was originally added so the merge hierarchy from the previous result couldn't be edited, but it also unintentionally blocks deletion.
 
-**New component: `src/components/app/NotificationBell.tsx`**
-- Bell icon button placed in `AppLayout.tsx` header, immediately to the LEFT of `<LanguageToggle />`. Styled to match existing header icon buttons (ghost variant, same size as `LanguageToggle` / `SidebarTrigger`).
-- Uses `lucide-react` `Bell` icon.
-- Red dot indicator (small `bg-destructive` 8px circle, top-right of the bell) shown when there are unread notifications.
-- Click opens a `Popover` (shadcn) anchored under the bell — small width (~360px). Theming uses semantic tokens (`bg-popover`, `border`, `text-foreground`), no hardcoded colors.
+**Fix**: In `CaseUpload.tsx`, stop passing pre-existing files in `lockedFileNames` so the X button is rendered for them. (Keep merge/unmerge protection by also rendering a separate, lighter lock for merge-related controls only — but practically: just remove the lock entirely; the merge edit UI for pre-existing files isn't critical and the user explicitly asked to remove files.)
 
-**Popover content**
-- Header row: "Notifications" title.
-- Scrollable list area sized to show ~4 items, rest scrolls (`max-h-[~320px]`, native `overflow-y-auto` — per memory, no Radix ScrollArea on dynamic max-h).
-- Each item: case color dot, line 1 = `Case "{name}" is ready for analysis.`, line 2 = relative timestamp. Unread items get a subtle accent (left border or bg-muted/50) and a small red dot.
-- Clicking an item: marks it read, closes popover, navigates to `/app/cases/{id}/results`.
-- Empty state: muted "No notifications yet".
-- Footer: small ghost "Clear all" button (only shown when list is non-empty).
+**Deletion already works end-to-end**: lines 769–791 already diff `originalDbFiles` against the remaining pre-existing files and call `deleteCaseFile()` for the removed ones BEFORE the new analysis job is queued. No extra wiring is needed.
 
-**Notification source / state**
-- Subscribe via Supabase Realtime to `cases` UPDATE events (similar to existing `dashboard-case-updates` channel) at the layout level so it works on every page.
-- Trigger condition: a case row transitions to `status = 'Ready'` (compare against previously seen status in an in-memory map keyed by case id; initial seed = current statuses fetched once on mount via `getCases()` so we don't fire for pre-existing Ready cases on first load).
-- Only notify for cases the user owns (RLS already restricts the subscription payload, so no extra filter needed; we still guard with `creator_id === user.id` defensively).
-- Persistence: store notifications in `localStorage` under key `notifications:{userId}` as an array of `{ id, caseId, caseName, createdAt, read }`. Cap at 50. This avoids any DB schema change and satisfies the "show last N + Clear all" UX. New notifications prepend; Clear all wipes the array.
-- Cross-tab sync via a `storage` event listener.
+**No other behavior changes**: pre-existing files still skip page counting, still don't count toward usage, and the "Already Processed" badge stays.
 
-**Sound**
-- Add a short subtle "dot" sound file at `public/sounds/notification.mp3` (small chime). Played via `new Audio('/sounds/notification.mp3').play()` when a new notification is added. Wrapped in try/catch to ignore autoplay-policy rejections.
-- I'll generate/source a small (<20KB) royalty-free soft tone for this.
+## 2) Make notifications truly real-time and backfilled
 
-**Header wiring**
-- In `AppLayout.tsx`, insert `<NotificationBell />` before `<LanguageToggle />` inside the right-side flex group.
+**Symptoms reported**: No new entry in the notification list, no red dot, no sound — even with the tab open. Should also work after logout/login.
 
-## 2) Archived cases handling
+**Root-cause review of `src/components/app/NotificationBell.tsx`**:
+- Realtime publication on `cases` is enabled and `REPLICA IDENTITY FULL` is set (verified). So the channel can deliver.
+- Two practical gaps:
+  a. The bootstrap that creates a `lastSeen` timestamp only runs **once per user session** (`bootstrappedRef`). On a brand-new install there is no `lastSeen`, so the code seeds sigs and writes `lastSeen=now` — but if anything else fails (e.g., channel never subscribes), the user never gets notifications.
+  b. There is no observability or fallback if the WebSocket channel fails (`CHANNEL_ERROR`, `TIMED_OUT`, browser throttling background tabs).
 
-**Dashboard Recent Activity (`src/components/app/RecentActivity.tsx`)**
-- Filter out `status === 'Archived'` cases before slicing the top 10.
-- Empty state stays as-is.
+**Fix plan for `NotificationBell.tsx`** (single file, isolated change):
 
-**Dashboard realtime (`src/pages/app/Dashboard.tsx`)**
-- No change needed; the filter inside `RecentActivity` handles it after the realtime state update.
+1. **Subscribe with status handling + auto-reconnect**
+   - Capture the `.subscribe((status) => { ... })` callback. On `CHANNEL_ERROR` / `TIMED_OUT` / `CLOSED`, remove the channel and re-create it after a short backoff (1s, 3s, 10s, capped).
+   - On `SUBSCRIBED`, immediately run a "catch-up" fetch (see #3) in case events were missed during the gap.
 
-**Archived case detail page**
-- Investigate `src/pages/app/CaseDetail.tsx` — the "Results will appear here once analysis is complete." message is currently shown based on a status check that excludes `Archived`. Update the logic so that when `status === 'Archived'` AND `result_zip_url` (or `previous_result_zip_url`) is present, the page renders the results viewer exactly like a `Ready` case (reuse the same code path used for `Ready`). If neither URL exists, keep the current empty message.
-- Ensure the "Add/Remove Files" and "Apply Changes" CTAs behave normally for archived cases (no scope change requested — just confirm they aren't blocked by an archived check; if they are, leave them as today since the user only asked for view access). I'll verify and call this out if the current behavior already gates these CTAs.
+2. **First-run seeding done right**
+   - On mount with no stored `lastSeen`, set `lastSeen = now()` so subsequent updates are correctly considered "new". Do NOT seed every existing Ready case into `notifiedSigsRef` (that was masking the dedup signal). Instead, seed only sigs of cases that already exist in `localStorage` as notifications.
 
-## Out of scope / not changing
-- No DB schema changes (notifications stored client-side per user).
-- No edge function changes.
-- No change to how cases become "Ready" — purely consuming the existing status transition.
-- No archive/unarchive UI changes; only view behavior.
+3. **Polling fallback (always-on safety net)**
+   - Every 30s while the tab is open (and immediately on `visibilitychange → visible`), call `getCases()` and, for any case with `creator_id === uid`, `status === "Ready"`, and `updated_at > lastSeen`, call `addNotification(c)`. Dedup via existing `notifiedSigsRef` so realtime + polling never double-notify.
+   - This guarantees notifications even if the WebSocket is blocked by the network or the browser throttles background tabs.
 
-## Technical notes
-- Realtime subscription is added in `AppLayout` so notifications work from any in-app route. We unsubscribe on unmount.
-- The seen-status map is initialized from a one-time `getCases()` fetch so refreshing the page on an already-Ready case does not re-trigger a notification.
-- `localStorage` keyed by `user.id` so notifications are per-account on shared browsers.
+4. **Login-time backfill**
+   - On every mount where `user.id` is known (not gated by `bootstrappedRef`), run one immediate catch-up using the same logic as #3. This covers the "user was signed out when the case became Ready" case.
 
-## Clarifying question
-- Should notifications also be triggered for cases owned by the user but transitioned to Ready via background processing while they were logged out (i.e., do we want to "backfill" missed Ready events on next login)? Default plan: NO — only show notifications for transitions observed while the app is open. If you want backfill, I can store a `lastSeenAt` timestamp and synthesize notifications for any case with `status='Ready'` and `updated_at > lastSeenAt` on app load.
+5. **Sound + red dot reliability**
+   - Keep current `audio.play()` with try/catch (autoplay policy may reject before first user interaction — accepted limitation).
+   - Red dot already keys off `unreadCount`; once #1–4 deliver items, it lights up automatically.
+
+6. **Cross-tab `lastSeen`**
+   - Continue updating `lastSeen` on every `addNotification` and also on each polling tick so other tabs and future sessions stay in sync.
+
+7. **Logout cleanup**
+   - On user change to `null`, tear down the channel and polling interval (already partially done — make explicit).
+
+**No changes** to: database schema, RLS, edge functions, dashboard realtime (`RecentActivity` is unaffected), the bell's UI, the audio file, or any other component.
+
+## Technical details
+
+Files touched:
+- `src/pages/app/CaseUpload.tsx` — remove the `lockedFileNames` prop value for pre-existing files (or pass `undefined`).
+- `src/components/app/NotificationBell.tsx` — rework subscription lifecycle, seeding, and add 30s polling + visibilitychange catch-up.
+
+Verification steps after build:
+1. Open Add Files dialog on an existing case → confirm X appears on each "Already Processed" row; clicking it removes the row from the list and submitting kicks off a re-run that deletes those `case_files` rows (existing log: `🗑️ Deleting N removed files BEFORE additions`).
+2. With app open in foreground, manually flip a case to `Ready` in the DB (or finish a real run) → notification appears within ~1s (realtime) and at worst within 30s (poll). Red dot lights up; sound plays if user has interacted with page.
+3. Log out, flip a case to `Ready`, log back in → notification appears immediately on mount via backfill.
+4. Background tab for several minutes while a case completes → on focus, `visibilitychange` triggers catch-up and any missed Ready cases appear.
+
+No regressions expected in: dashboard recent activity, archived cases handling, case detail page, results viewer, location permission flow.

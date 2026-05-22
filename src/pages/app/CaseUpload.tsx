@@ -1094,11 +1094,6 @@ export default function CaseUpload() {
             <FileUploader
               files={files}
               onFilesChange={setFiles}
-              lockedFileNames={
-                isAddFilesMode
-                  ? new Set(files.filter((f) => f.isPreExisting).map((f) => f.name))
-                  : undefined
-              }
               ownerMismatchAlerts={ownerMismatchAlerts}
               renderListHeaderActions={() => (
                 <TooltipProvider delayDuration={200}>
