@@ -1,61 +1,91 @@
-## 1) Restore the X (remove) button for previously uploaded files
+# Why the buttons disappear — root-cause analysis
 
-**Why it disappeared**: `src/pages/app/CaseUpload.tsx` (lines 1097–1101) passes `lockedFileNames` to `FileUploader` containing every pre-existing file. `FileUploader.tsx` hides the X button and Unmerge button for any file in that set (lines 600–625). The lock was originally added so the merge hierarchy from the previous result couldn't be edited, but it also unintentionally blocks deletion.
+The results page draws one row per entry in `case_files` and, for each, looks for three artifacts inside the result ZIP:
 
-**Fix**: In `CaseUpload.tsx`, stop passing pre-existing files in `lockedFileNames` so the X button is rendered for them. (Keep merge/unmerge protection by also rendering a separate, lighter lock for merge-related controls only — but practically: just remove the lock entirely; the merge edit UI for pre-existing files isn't critical and the user explicitly asked to remove files.)
+- `raw_transactions_{base}.xlsx` — Raw button
+- `summary_{base}.xlsx` — Summary button
+- `poi_flows_per_file_sankeys/sankey_{base}.{ext}.html` — Graph button
 
-**Deletion already works end-to-end**: lines 769–791 already diff `originalDbFiles` against the remaining pre-existing files and call `deleteCaseFile()` for the removed ones BEFORE the new analysis job is queued. No extra wiring is needed.
+Matching lives in `src/pages/app/CaseAnalysisResults.tsx` (lines ~1090–1160):
+- Raw / Summary use **exact case-insensitive** match on the base name.
+- Graph uses a **normalized** match (lowercased, all non-alphanumerics stripped).
 
-**No other behavior changes**: pre-existing files still skip page counting, still don't count toward usage, and the "Already Processed" badge stays.
+The mismatch comes from a split in our upload pipeline (`src/lib/uploadInput.ts`):
+- The **ZIP entry** is added with the **original** filename → backend uses original to name `raw_transactions_*`, `summary_*`, `sankey_*`.
+- The **DB row** in `case_files` is inserted with the **sanitized** filename (spaces/`[]{}^%\`><~#|` → `_`, collapsed, trimmed).
 
-## 2) Make notifications truly real-time and backfilled
+So `originalFile.file_name` (sanitized) often does not match the backend-produced base (original). That breaks the exact match (Raw/Summary) and, for long names, even the normalized match (Graph), because the backend truncates extremely long filenames to stay under the filesystem 255-char limit while the DB row keeps the long name.
 
-**Symptoms reported**: No new entry in the notification list, no red dot, no sound — even with the tab open. Should also work after logout/login.
+## Top 10 candidate causes
 
-**Root-cause review of `src/components/app/NotificationBell.tsx`**:
-- Realtime publication on `cases` is enabled and `REPLICA IDENTITY FULL` is set (verified). So the channel can deliver.
-- Two practical gaps:
-  a. The bootstrap that creates a `lastSeen` timestamp only runs **once per user session** (`bootstrappedRef`). On a brand-new install there is no `lastSeen`, so the code seeds sigs and writes `lastSeen=now` — but if anything else fails (e.g., channel never subscribes), the user never gets notifications.
-  b. There is no observability or fallback if the WebSocket channel fails (`CHANNEL_ERROR`, `TIMED_OUT`, browser throttling background tabs).
+1. DB stores sanitized name, ZIP ships original name → backend artifact names ≠ `originalFile.file_name`.
+2. Backend truncates very long artifact filenames; frontend compares full untruncated base → no normalized match either.
+3. Parentheses / `(1)` style suffix preserved by `sanitizeFilename` but sometimes stripped by backend's own slugger.
+4. Spaces in original filename converted to `_` by DB sanitizer but kept as spaces in ZIP entry → backend output may use either.
+5. Multi-file uploads where some files were pre-existing (`preExisting=true`) and re-added with different casing/sanitization, leaving stale `case_files` rows for the new run.
+6. `addFiles` inserts duplicates instead of replacing on re-run, so rows reference an older sanitized name that no longer matches new artifacts.
+7. Sankey folder path: backend nests under `poi_flows_per_file_sankeys/` but ZIP may also have `sankey_*.html` at root in some runs — current parser only reads the folder.
+8. Sankey filename embeds the extension (`sankey_FOO.xlsx.html`); for PDFs backend produces `sankey_FOO.pdf.html` — the `.replace(/\.(xlsx|pdf|csv)$/i, "")` only strips one trailing ext, which fails when the filename itself contains a dot (e.g. `... (1).pdf` → key becomes `... (1)` and the normalized lookup still works, but exact-key lookup fails).
+9. `lastSeen`/cache: stale cached `analysisData` from a previous run still rendered after a re-run.
+10. Artifact-zip adapter (`tryOpenArtifactZip`) returns a different key shape than legacy ZIP, so the same matcher behaves differently between the two storage backends.
 
-**Fix plan for `NotificationBell.tsx`** (single file, isolated change):
+## Two most probable causes (and why)
 
-1. **Subscribe with status handling + auto-reconnect**
-   - Capture the `.subscribe((status) => { ... })` callback. On `CHANNEL_ERROR` / `TIMED_OUT` / `CLOSED`, remove the channel and re-create it after a short backoff (1s, 3s, 10s, capped).
-   - On `SUBSCRIBED`, immediately run a "catch-up" fetch (see #3) in case events were missed during the gap.
+**A. DB-vs-ZIP filename divergence (causes 1 + 4 + 3).**
+Reproduces both reports:
+- The long PDF (`Account_Statement…_(1).pdf`) sanitized to almost the same name, so Raw/Summary exact-match still worked, but the very long base exceeded the backend's safe length for the nested `sankey_*.html` path and that file was renamed/truncated, breaking even the normalized Graph match.
+- The 8-PDF run had filenames with spaces/specials that the DB sanitized but the backend kept (or vice-versa), so every row failed exact match → no Raw/Summary/Graph buttons, even though the ZIP contained everything.
 
-2. **First-run seeding done right**
-   - On mount with no stored `lastSeen`, set `lastSeen = now()` so subsequent updates are correctly considered "new". Do NOT seed every existing Ready case into `notifiedSigsRef` (that was masking the dedup signal). Instead, seed only sigs of cases that already exist in `localStorage` as notifications.
+**B. Backend truncation of very long artifact paths (cause 2 + 8).**
+Independently explains why the single long-name PDF lost only the Graph button while keeping Raw/Summary: nested path `poi_flows_per_file_sankeys/sankey_<very-long>.pdf.html` is closer to the 255-char limit than top-level `raw_transactions_<very-long>.xlsx`, so only the sankey filename gets shortened.
 
-3. **Polling fallback (always-on safety net)**
-   - Every 30s while the tab is open (and immediately on `visibilitychange → visible`), call `getCases()` and, for any case with `creator_id === uid`, `status === "Ready"`, and `updated_at > lastSeen`, call `addNotification(c)`. Dedup via existing `notifiedSigsRef` so realtime + polling never double-notify.
-   - This guarantees notifications even if the WebSocket is blocked by the network or the browser throttles background tabs.
+# Fix strategy (no behavior changes elsewhere)
 
-4. **Login-time backfill**
-   - On every mount where `user.id` is known (not gated by `bootstrappedRef`), run one immediate catch-up using the same logic as #3. This covers the "user was signed out when the case became Ready" case.
+Goal: make the frontend matcher tolerant to (a) sanitization differences and (b) backend truncation, without touching the upload pipeline, backend, or any other flow.
 
-5. **Sound + red dot reliability**
-   - Keep current `audio.play()` with try/catch (autoplay policy may reject before first user interaction — accepted limitation).
-   - Red dot already keys off `unreadCount`; once #1–4 deliver items, it lights up automatically.
+### 1. Single source of truth for the comparison key
+Introduce one helper used by **all three** lookups (Raw, Summary, Sankey):
 
-6. **Cross-tab `lastSeen`**
-   - Continue updating `lastSeen` on every `addNotification` and also on each polling tick so other tabs and future sessions stay in sync.
+```text
+canonicalKey(name):
+  strip trailing .pdf/.xlsx/.xls/.csv (case-insensitive, once)
+  lowercase
+  replace any run of [^a-z0-9] with ""   // unifies spaces, _, -, (, ), .
+```
 
-7. **Logout cleanup**
-   - On user change to `null`, tear down the channel and polling interval (already partially done — make explicit).
+Apply to:
+- `originalFile.file_name` (DB / sanitized)
+- The base extracted from `raw_transactions_*`, `summary_*`
+- The sankey key extracted from `poi_flows_per_file_sankeys/sankey_*.html`
 
-**No changes** to: database schema, RLS, edge functions, dashboard realtime (`RecentActivity` is unaffected), the bell's UI, the audio file, or any other component.
+This alone fixes the 8-PDF "nothing shows" case and the parenthesis/space variants.
 
-## Technical details
+### 2. Length-tolerant fallback for truncation
+After the exact canonical-key compare fails, attempt a **prefix** match:
+- If `zipKey.startsWith(originalKey)` **or** `originalKey.startsWith(zipKey)` **and** the shorter side is at least, say, 32 chars (avoid false positives on short names), accept it.
+- Only one zip artifact may match a given original; if more than one candidate matches, prefer the longest common prefix to keep determinism.
 
-Files touched:
-- `src/pages/app/CaseUpload.tsx` — remove the `lockedFileNames` prop value for pre-existing files (or pass `undefined`).
-- `src/components/app/NotificationBell.tsx` — rework subscription lifecycle, seeding, and add 30s polling + visibilitychange catch-up.
+This recovers the long-filename Graph button without affecting short-name cases.
 
-Verification steps after build:
-1. Open Add Files dialog on an existing case → confirm X appears on each "Already Processed" row; clicking it removes the row from the list and submitting kicks off a re-run that deletes those `case_files` rows (existing log: `🗑️ Deleting N removed files BEFORE additions`).
-2. With app open in foreground, manually flip a case to `Ready` in the DB (or finish a real run) → notification appears within ~1s (realtime) and at worst within 30s (poll). Red dot lights up; sound plays if user has interacted with page.
-3. Log out, flip a case to `Ready`, log back in → notification appears immediately on mount via backfill.
-4. Background tab for several minutes while a case completes → on focus, `visibilitychange` triggers catch-up and any missed Ready cases appear.
+### 3. Sankey extension stripping is one-shot today
+Switch the sankey-key derivation to use the same `canonicalKey()` helper instead of the ad-hoc `.replace(/\.(xlsx|pdf|csv)$/i, "")` chain so embedded dots in filenames (`Foo (1).pdf`) no longer poison the key.
 
-No regressions expected in: dashboard recent activity, archived cases handling, case detail page, results viewer, location permission flow.
+### 4. Diagnostics (cheap, dev-only)
+When a row ends up with all three fields `null`, `console.warn` once with `originalFile.file_name`, the computed canonical key, and the first few zip basenames — so the next regression is one log line away.
+
+### 5. Out of scope on purpose
+- No changes to `uploadInput.ts` (don't risk breaking add-files / passwords / pre-existing-file flows).
+- No changes to backend or to `case_files` insertion (don't risk RLS / page-counting / mismatch-alert flows).
+- No changes to the Graph / Raw / Summary viewers themselves; we only change which zip entry is handed to them.
+
+## Files to touch
+- `src/pages/app/CaseAnalysisResults.tsx` — replace the three matcher blocks (~lines 1013–1041 and 1090–1160) with `canonicalKey` + prefix fallback. Single function, ~25 lines.
+
+## Validation checklist
+- Existing case with short filenames (`aa.pdf`) — Raw/Summary/Graph still appear.
+- Reopen the long-name PDF case — Graph button now appears alongside Raw/Summary.
+- Reopen the 8-PDF case — all three buttons appear for every row.
+- Cases with `(1)`, spaces, mixed case in original names — all three buttons appear.
+- Re-run via "Add or Remove Files" — buttons still appear after the new ZIP arrives.
+- Artifact-zip path (`tryOpenArtifactZip`) — same matcher runs, so behavior is consistent.
+- No console errors; the `Files Processed` KPI, mismatch-alert, and report-data flows are untouched.
