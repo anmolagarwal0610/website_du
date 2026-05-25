@@ -126,6 +126,27 @@ export const updateCaseStatus = async (caseId: string, status: CaseStatus) => {
   return data as CaseRecord | null;
 };
 
+// Restore an archived case back to a sensible non-archived status.
+// We infer the target from existing columns so no schema change is needed.
+export const restoreCaseStatus = async (caseId: string) => {
+  const { data: row, error: fetchErr } = await supabase
+    .from("cases")
+    .select("result_zip_url, csv_zip_url, hitl_stage")
+    .eq("id", caseId)
+    .maybeSingle();
+  if (fetchErr) throw fetchErr;
+
+  let target: CaseStatus = "Draft";
+  const r = row as any;
+  if (r?.result_zip_url) {
+    target = "Ready";
+  } else if (r?.hitl_stage || r?.csv_zip_url) {
+    target = "Review";
+  }
+
+  return updateCaseStatus(caseId, target);
+};
+
 export const updateCaseWithResults = async (caseId: string, resultZipUrl: string) => {
   const { data, error } = await supabase
     .from("cases")

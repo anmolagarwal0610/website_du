@@ -96,7 +96,11 @@
     "clear": "Clear",
     "caseArchived": "Case archived",
     "caseArchivedDesc": "The case has been archived successfully.",
-    "archiveError": "Failed to archive the case."
+    "archiveError": "Failed to archive the case.",
+    "unarchive": "Unarchive",
+    "caseUnarchived": "Case unarchived",
+    "caseUnarchivedDesc": "The case has been restored successfully.",
+    "unarchiveError": "Failed to unarchive the case."
   },
   "status": {
     "ready": "Ready",

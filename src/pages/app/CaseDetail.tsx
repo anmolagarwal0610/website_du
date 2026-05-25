@@ -5,11 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { getCaseById, getCaseFiles, getCaseEvents, deleteCase, type CaseRecord, type CaseFileRecord, type EventRecord } from "@/api/cases";
+import { getCaseById, getCaseFiles, getCaseEvents, deleteCase, updateCaseStatus, restoreCaseStatus, type CaseRecord, type CaseFileRecord, type EventRecord } from "@/api/cases";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "@/hooks/use-toast";
 import StatusBadge from "@/components/app/StatusBadge";
-import { ArrowLeft, FileText, FileSpreadsheet, Clock, CheckCircle, Upload, Trash2, Download, AlertCircle, Eye, FileSearch, FileCheck, FilePlus, Loader2 } from "lucide-react";
+import { ArrowLeft, FileText, FileSpreadsheet, Clock, CheckCircle, Upload, Trash2, Download, AlertCircle, Eye, FileSearch, FileCheck, FilePlus, Loader2, Archive, ArchiveRestore } from "lucide-react";
 import DocumentHead from "@/components/common/DocumentHead";
 import DeleteCaseModal from "@/components/modals/DeleteCaseModal";
 import CaseStatusMessage from "@/components/app/CaseStatusMessage";
@@ -42,6 +42,7 @@ export default function CaseDetail() {
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [isTogglingArchive, setIsTogglingArchive] = useState(false);
   const [csvFileCount, setCsvFileCount] = useState(0);
   const [previewFile, setPreviewFile] = useState<{ name: string; url: string } | null>(null);
   const [addFilesDialogOpen, setAddFilesDialogOpen] = useState(false);
@@ -418,6 +419,54 @@ export default function CaseDetail() {
             <StatusBadge status={case_.status} />
           </div>
           <TooltipProvider>
+            <div className="flex items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={isTogglingArchive}
+                  onClick={async () => {
+                    if (!case_ || isTogglingArchive) return;
+                    setIsTogglingArchive(true);
+                    try {
+                      const isArchived = case_.status === 'Archived';
+                      const updated = isArchived
+                        ? await restoreCaseStatus(case_.id)
+                        : await updateCaseStatus(case_.id, 'Archived');
+                      if (updated) {
+                        setCase(updated);
+                      } else {
+                        setCase({ ...case_, status: isArchived ? 'Ready' : 'Archived' } as CaseRecord);
+                      }
+                      toast({
+                        title: isArchived ? t('cases.caseUnarchived') : t('cases.caseArchived'),
+                        description: isArchived ? t('cases.caseUnarchivedDesc') : t('cases.caseArchivedDesc'),
+                      });
+                    } catch (err) {
+                      console.error('Failed to toggle archive:', err);
+                      toast({
+                        title: t('errors.error'),
+                        description: case_.status === 'Archived' ? t('cases.unarchiveError') : t('cases.archiveError'),
+                        variant: 'destructive',
+                      });
+                    } finally {
+                      setIsTogglingArchive(false);
+                    }
+                  }}
+                  className="opacity-60 hover:opacity-100"
+                >
+                  {case_.status === 'Archived' ? (
+                    <ArchiveRestore className="h-4 w-4" />
+                  ) : (
+                    <Archive className="h-4 w-4" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                <p>{case_.status === 'Archived' ? t('cases.unarchive') : t('cases.archive')}</p>
+              </TooltipContent>
+            </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -433,6 +482,7 @@ export default function CaseDetail() {
                 <p>Delete Case</p>
               </TooltipContent>
             </Tooltip>
+            </div>
           </TooltipProvider>
         </div>
 
@@ -696,7 +746,7 @@ export default function CaseDetail() {
             <CardTitle>{t('caseDetail.analysisResultsHeading')}</CardTitle>
           </CardHeader>
           <CardContent>
-            {case_.status === 'Ready' ? <div className="text-center py-8">
+            {(case_.status === 'Ready' || (case_.status === 'Archived' && hasResults)) ? <div className="text-center py-8">
                 <CheckCircle className="h-12 w-12 mx-auto mb-3 text-success" />
                 <p className="font-medium mb-2">{t('caseDetail.analysisComplete')}</p>
                 <p className="text-sm text-muted-foreground mb-4">

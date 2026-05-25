@@ -15,8 +15,9 @@ export default function RecentActivity({ cases }: RecentActivityProps) {
   const navigate = useNavigate();
   const { t } = useTranslation();
   
-  // Get the 10 most recent cases
+  // Get the 10 most recent cases, excluding Archived
   const recentCases = cases
+    .filter((c) => c.status !== 'Archived')
     .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
     .slice(0, 10);
 
