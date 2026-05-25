@@ -132,6 +132,8 @@ export default function CaseAnalysisResults() {
   const { user } = useAuth();
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
+  const [fundTrailClickPayload, setFundTrailClickPayload] =
+    useState<FundTrailNodeClickPayload | null>(null);
   const [selectedPOI, setSelectedPOI] = useState<ParsedAnalysisData["poiHtmlFiles"][0] | null>(null);
   const [poiModalOpen, setPOIModalOpen] = useState(false);
   const [currentPOIIndex, setCurrentPOIIndex] = useState(0);
