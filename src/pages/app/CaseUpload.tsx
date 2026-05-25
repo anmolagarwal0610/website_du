@@ -90,6 +90,10 @@ export default function CaseUpload() {
   // Raw `timeline_config.json` text from the previous result ZIP, kept verbatim
   // so we can re-emit it when the user makes no timeline changes.
   const [existingTimelineConfig, setExistingTimelineConfig] = useState<string | null>(null);
+  // Raw `file_list.json` bytes from the previous result ZIP, forwarded verbatim
+  // to the backend on every Add/Remove Files rerun so the canonical inventory
+  // is preserved across runs.
+  const [existingFileList, setExistingFileList] = useState<ArrayBuffer | null>(null);
   const [mapDialogFile, setMapDialogFile] = useState<FileItem | null>(null);
   const [ownerMismatchAlerts, setOwnerMismatchAlerts] = useState<
     import("@/utils/ownerMismatchAlerts").OwnerMismatchAlerts | null
