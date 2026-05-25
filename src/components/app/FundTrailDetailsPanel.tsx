@@ -354,18 +354,33 @@ export default function FundTrailDetailsPanel({
 
         // Single owner
         const owner = p.connectedOwners[0];
-        const ownerKey = (owner?.ownerName || owner?.statementName || owner?.id || "").trim();
-        if (!ownerKey) {
+        // Prefer statementName / id (file basename) over ownerName, because
+        // raw_transactions_*.xlsx files are keyed off the source statement
+        // filename, not the human owner name. e.g. owner "SAHIL" maps to
+        // raw_transactions_sahil_statement.xlsx, not raw_transactions_SAHIL.xlsx.
+        const rawCandidates = [owner?.statementName, owner?.id, owner?.ownerName]
+          .map((v) => (v || "").trim())
+          .filter(Boolean);
+        if (rawCandidates.length === 0) {
           updateTab(p.nodeId, { status: "ready", kind: "empty" });
           return;
         }
-        const { matchedFileName, transactions } = await loadRawTransactionsForOwner(
-          zipData,
-          p.entityName,
-          ownerKey,
-          [],
-          { rawDataCache, onCacheRawData }
-        );
+        let matchedFileName: string | null = null;
+        let transactions: TransactionRow[] = [];
+        for (const candidate of rawCandidates) {
+          const res = await loadRawTransactionsForOwner(
+            zipData,
+            p.entityName,
+            candidate,
+            [],
+            { rawDataCache, onCacheRawData }
+          );
+          if (res.matchedFileName) {
+            matchedFileName = res.matchedFileName;
+            transactions = res.transactions;
+            break;
+          }
+        }
         updateTab(p.nodeId, {
           status: "ready",
           kind: "raw",
