@@ -151,6 +151,7 @@ export default function CaseAnalysisResults() {
 
   // State for Fund Trail share dialog
   const [shareFundTrailOpen, setShareFundTrailOpen] = useState(false);
+  const [shareFundTrailHtml, setShareFundTrailHtml] = useState<string | null>(null);
 
   // Grouping overrides state for name merge/demerge
   const [groupingOverrides, setGroupingOverrides] = useState<{
