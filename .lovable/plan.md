@@ -1,139 +1,88 @@
-## 1) Archive / Unarchive flow
+## Goal
 
-### Current state
+Listen for the new `fundtrail:nodeClick` event from the Fund Trail HTML iframe and render the matching beneficiary/POI transaction data inline (Chrome-style tabs) directly below the graph, inside the existing "Transaction Flow Analysis" card. No popup. Reuse the exact extraction logic the Overall Beneficiaries table already uses.
 
-- `updateCaseStatus(caseId, 'Archived')` exists in `src/api/cases.ts` and is wired only from the `CaseListView` dropdown.
-- `'Archived'` is already in `CaseStatus`. The dropdown always shows "Archive" even when the case is already archived.
-- No UI on the case preview page (`CaseDetail.tsx`) to archive.
+## Existing pieces being reused
 
-### Changes
+- **Event transport** — `FundTrailViewer.tsx` already consumes `fundtrail:save` via both `window.addEventListener("message", ...)` (postMessage from iframe) and `iframe.contentWindow.addEventListener("fundtrail:save", ...)` (CustomEvent). Mirror both for the new type.
+- **Extraction logic** — `ExcelViewer.handleBeneficiaryClick` (src/components/app/ExcelViewer.tsx ~L202–385) already implements the two branches:
+  - `filesPresent > 1` → load `POI_<sanitized>.xlsx` (sanitize: `name.trim().replace(/[^\w.-]+/g, '_')`, with a normalized-fallback search across all `POI_*.xlsx`), parse, build `POITransactionRow[]`.
+  - `filesPresent == 1` → load `raw_transactions_<sourceFile>.xlsx`, filter by `beneficiary` (lowercased) plus aliases from "Similar Names", build `TransactionRow[]`.
+- **Table UIs** — `POITransactionsDialog` and `BeneficiaryTransactionsDialog` already render those rows with the exact columns, formatting and Download button. Their table bodies + download handler will be extracted into reusable presentational components so we can render them inline (not in a `<Dialog>`).
 
-**a. New helper `restoreCaseStatus(caseId)` in `src/api/cases.ts**`
+## Changes
 
-- Reads the case row; picks the restore target:
-  - `Ready` if `result_zip_url` is set OR a secure result file exists,
-  - else `Review` if `hitl_stage` is set / CSVs exist,
-  - else `Draft`.
-- Calls `updateCaseStatus(caseId, target)`.
-- Keeps logic in one place so list view + detail view share it.
+### 1) `src/components/app/FundTrailViewer.tsx`
 
-**b. `CaseListView.tsx` dropdown**
+- Add an optional prop `onNodeClick?: (payload: NodeClickPayload) => void`.
+- Inside the existing `message` listener, add a branch for `event.data?.type === "fundtrail:nodeClick"` that calls `onNodeClick?.(event.data.data)`.
+- Inside the existing iframe `addEventListener` block, also attach a `"fundtrail:nodeClick"` CustomEvent listener that calls `onNodeClick?.(customEvent.detail)`.
+- Log `console.log("Fund Trail Node Click received:", payload)` on receipt (per spec).
 
-- Replace single "Archive" item with a conditional item:
-  - If `caseItem.status === 'Archived'` → "Unarchive" (calls `restoreCaseStatus`).
-  - Else → "Archive" (existing path).
-- Update toast strings (`cases.caseUnarchived`, `cases.caseUnarchivedDesc`, `cases.unarchive`, `cases.unarchiveError`) and add them to `en.json` and `hi.json`.
-- Keep the page reload after action (matches existing pattern).
+### 2) New file `src/utils/beneficiaryExtraction.ts`
 
-**c. `CaseDetail.tsx` header — new subtle Archive/Unarchive icon button**
+Pure async helpers extracted verbatim from `ExcelViewer.handleBeneficiaryClick`:
 
-- Insert directly to the left of the existing Trash icon (same `variant="ghost" size="icon" opacity-60 hover:opacity-100` styling so it reads as subtle).
-- Icon: `Archive` from `lucide-react` when not archived; `ArchiveRestore` when archived.
-- Tooltip: "Archive Case" / "Unarchive Case".
-- Wraps in the same `TooltipProvider/Tooltip` block so spacing matches.
-- On click → call `updateCaseStatus(id, 'Archived')` or `restoreCaseStatus(id)`, show a toast, then `setCase(prev => ({ ...prev, status: newStatus }))` so the badge updates without a hard reload.
-- No layout/UI shifts elsewhere.
+- `loadPoiTransactions(zipData, beneficiaryName, caches)` → returns `{ matchedFileName, transactions: POITransactionRow[] }`.
+- `loadRawTransactionsForOwner(zipData, beneficiaryName, ownerKey, aliases, caches)` → returns `{ matchedFileName, transactions: TransactionRow[] }`.
+- Includes the same sanitizer/normalizer/source-file fallback already in ExcelViewer. ExcelViewer is refactored to call these helpers so the logic stays single-sourced.
 
-### Why no DB migration
+### 3) New file `src/components/app/FundTrailDetailsPanel.tsx`
 
-- We rely on the existing `cases.status` field — no schema change is needed. `restoreCaseStatus` infers the target from columns that already exist.
+Tabbed details panel rendered below the Fund Trail viewer.
 
----
+- Props: `payload | null` (latest click), `zipData`, plus cache setters/getters from parent.
+- Internal state: `tabs: Array<{ nodeId, entityName, payload, status: 'loading'|'ready'|'error', kind: 'poi'|'raw'|'empty', poiRows?, rawRows?, error? }>`, `activeNodeId`.
+- On new payload prop:
+  1. If a tab with same `nodeId` exists → just activate it (no refetch).
+  2. Else push a new tab (cap 10; evict oldest beyond that), set `loading`, kick off extraction:
+    - `connectedOwnerCount === 0` → `kind: 'empty'`, status `ready`.
+    - `connectedOwnerCount > 1` → call `loadPoiTransactions` → `kind: 'poi'`.
+    - `connectedOwnerCount === 1` → derive `ownerKey = ownerName || statementName || id` (strip extension), call `loadRawTransactionsForOwner` → `kind: 'raw'`. Pass aliases as empty (we have no Similar Names row in this flow).
+  3. De-dupe in-flight loads per `nodeId` (ref-based guard) so rapid clicks don't race.
+- Tab bar: horizontally scrollable, label truncated with `title` tooltip on full name, small `×` close button. Closing the active tab activates the previous (or next, or hides the panel).
+- Active tab content:
+  - `loading` → spinner.
+  - `error` → inline error message inside the tab body.
+  - `empty` → "No connected statements found for this entity".
+  - `poi` → reuses the POI table renderer (extracted from `POITransactionsDialog`), wrapped in a `max-h-[60vh] overflow-y-auto` container, with the same Download button (filename `POI_<entity>_transactions.csv` matching existing convention).
+  - `raw` → reuses the raw transactions table renderer (extracted from `BeneficiaryTransactionsDialog`), same scroll wrapper and Download button.
+- Active tab is styled with the design-system accent (matching the existing `TabsTrigger` look used elsewhere in this page).
 
-## 2) Share Fund Trail — RCA + fix
+### 4) Refactor existing dialogs
 
-### Symptoms
+Split each of `BeneficiaryTransactionsDialog.tsx` and `POITransactionsDialog.tsx` into:
 
-- Clicking the Share button on the Transaction Flow Analysis section, copying the link, opening in a new tab → diagram renders empty.
-- Used to work earlier.
+- A `…TableView` component (table + toolbar + download handler) — pure, no `<Dialog>`.
+- The existing dialog wraps the `…TableView`, so the popup flow on Overall Beneficiaries is unchanged.
+The new `FundTrailDetailsPanel` uses the `…TableView` components directly.
 
-### Root cause analysis
+### 5) `src/pages/app/CaseAnalysisResults.tsx`
 
-`src/components/app/ShareFundTrailDialog.tsx` uploads whatever the page passes in `fundTrailHtml`. The page (`CaseAnalysisResults.tsx` line 806) sets:
-
-```ts
-parsedData.fundTrailHtml = await zipData.file("fund_trail_main.html").async("text");
-```
-
-This is the **raw template HTML straight from the result ZIP**, not the current rendered iframe state. Two things broke it:
-
-1. **The backend's `fund_trail_main.html` no longer ships with the data inlined.** The interactive viewer in the app (`FundTrailViewer.tsx`) hydrates the iframe via `postMessage` using cached data from the parent (see memory note `features/fund-trail-view-persistence` and the `getFundTrailViewData` API). The standalone HTML, when loaded outside the app, has no parent to message → empty diagram.
-2. The shared page (`src/pages/SharedFundTrail.tsx`) renders the HTML inside an iframe with `sandbox="allow-scripts"` — no access to `localStorage`/parent — so even a self-bootstrapping HTML cannot read app state.
-
-The previous version worked because the backend used to inline the dataset into `fund_trail_main.html`; the new flow externalises that data and relies on the live app to inject it.
-
-### Fix strategy
-
-Capture the **fully-hydrated** HTML at share time, not the raw ZIP entry.
-
-- In `FundTrailViewer.tsx`, expose an existing-or-new `getFullHtml()` method via the same `postMessage` channel already used for `getFundTrailViewData`. The iframe responds with `document.documentElement.outerHTML` (which now contains the injected dataset as a `<script>` tag added during hydration) plus any required JSON blobs serialised inline.
-- In `CaseAnalysisResults.tsx`, when the user clicks Share:
-  1. Ask the live iframe for its hydrated HTML (await one round-trip).
-  2. Pass that string as `fundTrailHtml` to `ShareFundTrailDialog`.
-  3. Fall back to the raw ZIP HTML only if the iframe is not mounted (degraded but no worse than today).
-- No change to the `create-fund-trail-share` edge function or `SharedFundTrail.tsx` is required — they already accept arbitrary HTML.
-
-Validation: create a share, open in incognito, confirm the diagram renders and is interactive.
-
----
-
-## 3) Forward `file_list.json` on every rerun
-
-### Current state
-
-- Result ZIPs now contain `file_list.json`. It is not extracted/forwarded on rerun.
-- Two rerun paths exist:
-  - **Add or Remove Files** → `src/pages/app/CaseUpload.tsx` (`handleStartAnalysis`, around lines 530–730). Already extracts and re-emits `grouping_logic.json`, `merge_config.json`, `timeline_config.json`, `header_mapping.json` into `configFiles`.
-  - **Apply Changes on results page** → `src/pages/app/CaseAnalysisResults.tsx` (`handleApplyChanges`, around lines 472–597). Already re-emits `grouping_logic.json`, `merge_config.json`, `timeline_config.json` into `newZip`.
-
-### Changes
-
-**a. `CaseUpload.tsx` (Add/Remove Files path)**
-
-- In `loadPreExistingFiles` (alongside the grouping_logic extraction at ~L534), also extract `file_list.json` from the previous result ZIP and store in a new `existingFileList` state.
-- In `handleStartAnalysis`, when `isAddFilesMode && existingFileList`, push a `file_list.json` `File` into `configFiles` exactly like `grouping_logic.json`.
-
-**b. `CaseAnalysisResults.tsx` (Apply Changes path)**
-
-- In `handleApplyChanges`, after the existing `merge_config.json` forwarding block (~L573), do the same for `file_list.json`:
-  ```ts
-  const prevFileList = analysisData.zipData.file("file_list.json");
-  if (prevFileList) {
-    const bytes = await prevFileList.async("arraybuffer");
-    newZip.file("file_list.json", bytes);
-  }
+- Add state `const [fundTrailClickPayload, setFundTrailClickPayload] = useState<NodeClickPayload | null>(null);`.
+- Pass `onNodeClick={setFundTrailClickPayload}` to both `<FundTrailViewer>` usages (tabs branch + single-graph branch).
+- Below the entire `Tabs`/single-graph block (still inside the `<CardContent>` of the Transaction Flow Analysis card), render:
+  ```tsx
+  <FundTrailDetailsPanel
+    payload={fundTrailClickPayload}
+    zipData={analysisData.zipData}
+    rawDataCache={rawDataCache}
+    poiDataCache={poiDataCache}
+    onCacheRawData={…}
+    onCachePOIData={…}
+  />
   ```
-- Verbatim pass-through; no parsing.
+  Use the same cache maps already passed to `LazySummaryTableViewer` / `ExcelViewer` (they exist in this page).
+- Panel is hidden (`return null`) when there are zero tabs.
 
-### Notes
+### 6) Types
 
-- No backend / edge-function / DB changes needed — backend already consumes config JSONs from the uploaded ZIP.
-- No UI changes; this is a silent payload addition.
+Add `src/types/fundTrail.ts` with `NodeClickPayload` (exact shape from spec) and re-export from both `FundTrailViewer` and `FundTrailDetailsPanel`.
 
----
+## Out of scope
 
-## Validation checklist (manual QA after build)
-
-1. **Archive/Unarchive**
-  - On list view: archive a Ready case → moves to Archived; dropdown now shows "Unarchive"; clicking restores it to Ready (case opens normally).
-  - On case detail: the new Archive icon appears left of the Trash icon, same subtle styling. Clicking it toggles archive/unarchive without breaking other actions (delete still works).
-2. **Share Fund Trail**
-  - Open a Ready case → Transaction Flow Analysis → Share → copy link → open in incognito → diagram renders with data and is interactive.
-3. **Rerun `file_list.json` forwarding**
-  - Add or Remove Files rerun: inspect the assembled ZIP in DevTools network panel or backend logs — `file_list.json` is present.
-  - Apply Changes rerun on results page: same check, `file_list.json` is present.
-4. Existing flows unchanged: file upload, mapping, grouping edits, timeline edits, delete, KPIs, mismatch alerts, secure download, notifications.
-
----
-
-## Files to touch
-
-- `src/api/cases.ts` — add `restoreCaseStatus`.
-- `src/components/app/CaseListView.tsx` — conditional Archive/Unarchive item.
-- `src/pages/app/CaseDetail.tsx` — add Archive/Unarchive icon button; update local state on action.
-- `src/components/app/FundTrailViewer.tsx` — add `getFullHtml` postMessage handler.
-- `src/pages/app/CaseAnalysisResults.tsx` — request hydrated HTML before opening share dialog; forward `file_list.json` in `handleApplyChanges`.
-- `src/pages/app/CaseUpload.tsx` — extract + forward `file_list.json` in Add/Remove Files mode.
-- `src/i18n/locales/en.json`, `src/i18n/locales/hi.json` — add unarchive strings.
-
-No DB migration. No backend / edge-function changes.
+- No changes to the Fund Trail HTML itself.
+- No changes to the Overall Beneficiaries popup behavior or any other flow.
+- No persistence of tabs across refresh.  
+  
+The only visible change for the user is that now this table appears below the HTML graph when they click on a Node

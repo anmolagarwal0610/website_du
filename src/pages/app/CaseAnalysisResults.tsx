@@ -55,6 +55,8 @@ import { listPreviousRawEntries } from "@/utils/rawFiles";
 import LazySummaryTableViewer from "@/components/app/LazySummaryTableViewer";
 import FilePreviewModal from "@/components/app/FilePreviewModal";
 import FundTrailViewer from "@/components/app/FundTrailViewer";
+import FundTrailDetailsPanel from "@/components/app/FundTrailDetailsPanel";
+import type { FundTrailNodeClickPayload } from "@/types/fundTrail";
 import ShareFundTrailDialog from "@/components/app/ShareFundTrailDialog";
 import ApplyChangesDialog, { GroupingOverridesState } from "@/components/app/ApplyChangesDialog";
 import BatchTraceModal from "@/components/app/BatchTraceModal";
@@ -130,6 +132,8 @@ export default function CaseAnalysisResults() {
   const { user } = useAuth();
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
+  const [fundTrailClickPayload, setFundTrailClickPayload] =
+    useState<FundTrailNodeClickPayload | null>(null);
   const [selectedPOI, setSelectedPOI] = useState<ParsedAnalysisData["poiHtmlFiles"][0] | null>(null);
   const [poiModalOpen, setPOIModalOpen] = useState(false);
   const [currentPOIIndex, setCurrentPOIIndex] = useState(0);
@@ -1793,6 +1797,7 @@ export default function CaseAnalysisResults() {
                             onShare={openFundTrailShare}
                             className="h-[80vh]"
                             renderToolbar={(toolbar) => toolbar}
+                            onNodeClick={setFundTrailClickPayload}
                           />
                         </TabsContent>
                       )}
@@ -1837,6 +1842,7 @@ export default function CaseAnalysisResults() {
                       caseId={id!}
                       onShare={openFundTrailShare}
                       className="h-[80vh]"
+                      onNodeClick={setFundTrailClickPayload}
                     />
                   );
                 }
@@ -1901,6 +1907,18 @@ export default function CaseAnalysisResults() {
                 }
                 return null;
               })()}
+              <FundTrailDetailsPanel
+                payload={fundTrailClickPayload}
+                zipData={analysisData.zipData}
+                rawDataCache={analysisData.rawDataMap}
+                poiDataCache={analysisData.poiDataMap}
+                onCacheRawData={(fileName, data) => {
+                  analysisData.rawDataMap.set(fileName, data);
+                }}
+                onCachePOIData={(fileName, data) => {
+                  analysisData.poiDataMap.set(fileName, data);
+                }}
+              />
             </CardContent>
           </Card>
         )}
