@@ -599,6 +599,16 @@ export default function CaseAnalysisResults() {
         }
       }
 
+      // Always forward file_list.json verbatim if it existed in the previous
+      // result ZIP, so the backend keeps the canonical file inventory across
+      // every rerun (Apply Changes path).
+      const prevFileList = analysisData.zipData.file("file_list.json");
+      if (prevFileList) {
+        const fileListBytes = await prevFileList.async("arraybuffer");
+        newZip.file("file_list.json", fileListBytes);
+        console.log("📋 Forwarding file_list.json from previous result ZIP");
+      }
+
       // Always include the latest timeline_config.json:
       // - If the user changed the master, send the new one (preserving any
       //   previous per_file overrides from the prior config).
