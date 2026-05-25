@@ -55,6 +55,8 @@ import { listPreviousRawEntries } from "@/utils/rawFiles";
 import LazySummaryTableViewer from "@/components/app/LazySummaryTableViewer";
 import FilePreviewModal from "@/components/app/FilePreviewModal";
 import FundTrailViewer from "@/components/app/FundTrailViewer";
+import FundTrailDetailsPanel from "@/components/app/FundTrailDetailsPanel";
+import type { FundTrailNodeClickPayload } from "@/types/fundTrail";
 import ShareFundTrailDialog from "@/components/app/ShareFundTrailDialog";
 import ApplyChangesDialog, { GroupingOverridesState } from "@/components/app/ApplyChangesDialog";
 import BatchTraceModal from "@/components/app/BatchTraceModal";
