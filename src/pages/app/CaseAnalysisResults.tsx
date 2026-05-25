@@ -1780,7 +1780,7 @@ export default function CaseAnalysisResults() {
                           <FundTrailViewer
                             htmlContent={analysisData.fundTrailHtml!}
                             caseId={id!}
-                            onShare={() => setShareFundTrailOpen(true)}
+                            onShare={openFundTrailShare}
                             className="h-[80vh]"
                             renderToolbar={(toolbar) => toolbar}
                           />
@@ -1825,7 +1825,7 @@ export default function CaseAnalysisResults() {
                     <FundTrailViewer
                       htmlContent={analysisData.fundTrailHtml!}
                       caseId={id!}
-                      onShare={() => setShareFundTrailOpen(true)}
+                      onShare={openFundTrailShare}
                       className="h-[80vh]"
                     />
                   );
@@ -2370,9 +2370,12 @@ export default function CaseAnalysisResults() {
       {analysisData.fundTrailHtml && (
         <ShareFundTrailDialog
           open={shareFundTrailOpen}
-          onOpenChange={setShareFundTrailOpen}
+          onOpenChange={(open) => {
+            setShareFundTrailOpen(open);
+            if (!open) setShareFundTrailHtml(null);
+          }}
           caseId={id!}
-          fundTrailHtml={analysisData.fundTrailHtml}
+          fundTrailHtml={shareFundTrailHtml || analysisData.fundTrailHtml}
         />
       )}
 
