@@ -542,6 +542,14 @@ export default function CaseUpload() {
         console.log('📋 Extracted existing grouping_logic.json for forwarding');
       }
 
+      // Extract file_list.json (verbatim) for forwarding back on rerun.
+      const fileListEntry = zipData.file("file_list.json");
+      if (fileListEntry) {
+        const bytes = await fileListEntry.async("arraybuffer");
+        setExistingFileList(bytes);
+        console.log('📋 Extracted existing file_list.json for forwarding');
+      }
+
       setFiles(preExistingFiles);
       // Store original pre-existing filenames for removal tracking
       setOriginalPreExistingFiles(preExistingFiles.map(f => f.name));
