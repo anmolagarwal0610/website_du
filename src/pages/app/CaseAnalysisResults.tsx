@@ -1151,6 +1151,16 @@ export default function CaseAnalysisResults() {
           });
       const rawIndex = indexByPrefix("raw_transactions_");
       const summaryIndex = indexByPrefix("summary_");
+      console.log(
+        "[Analysis] artifact index sizes — raw:",
+        rawIndex.length,
+        "summary:",
+        summaryIndex.length,
+        "sankey:",
+        normalizedSankeyIndex.size,
+        "total zip entries:",
+        analysisFileNames.length,
+      );
 
       const findInIndex = (idx: IndexedEntry[], target: string) => {
         const exact = idx.find((e) => e.canon === target);
