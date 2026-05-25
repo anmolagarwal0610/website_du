@@ -419,6 +419,7 @@ export default function CaseDetail() {
             <StatusBadge status={case_.status} />
           </div>
           <TooltipProvider>
+            <div className="flex items-center gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -481,6 +482,7 @@ export default function CaseDetail() {
                 <p>Delete Case</p>
               </TooltipContent>
             </Tooltip>
+            </div>
           </TooltipProvider>
         </div>
 

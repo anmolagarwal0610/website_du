@@ -1,88 +1,54 @@
-## Goal
+## Root cause assessment
 
-Listen for the new `fundtrail:nodeClick` event from the Fund Trail HTML iframe and render the matching beneficiary/POI transaction data inline (Chrome-style tabs) directly below the graph, inside the existing "Transaction Flow Analysis" card. No popup. Reuse the exact extraction logic the Overall Beneficiaries table already uses.
+### 1) Delete Case fails on some cases
+The failing case has a `jobs.result_file_id -> result_files.id` foreign key. The existing `delete_case_storage_files()` trigger deletes `result_files` before clearing/deleting the referencing `jobs` rows, so Postgres blocks the delete with `23503`.
 
-## Existing pieces being reused
+**Fix:** update the database cleanup function so case deletion first clears `jobs.result_file_id` for the case, then deletes `result_artifacts`, `result_files`, shared Fund Trail rows, storage objects, and finally lets normal `ON DELETE CASCADE` remove case child rows.
 
-- **Event transport** — `FundTrailViewer.tsx` already consumes `fundtrail:save` via both `window.addEventListener("message", ...)` (postMessage from iframe) and `iframe.contentWindow.addEventListener("fundtrail:save", ...)` (CustomEvent). Mirror both for the new type.
-- **Extraction logic** — `ExcelViewer.handleBeneficiaryClick` (src/components/app/ExcelViewer.tsx ~L202–385) already implements the two branches:
-  - `filesPresent > 1` → load `POI_<sanitized>.xlsx` (sanitize: `name.trim().replace(/[^\w.-]+/g, '_')`, with a normalized-fallback search across all `POI_*.xlsx`), parse, build `POITransactionRow[]`.
-  - `filesPresent == 1` → load `raw_transactions_<sourceFile>.xlsx`, filter by `beneficiary` (lowercased) plus aliases from "Similar Names", build `TransactionRow[]`.
-- **Table UIs** — `POITransactionsDialog` and `BeneficiaryTransactionsDialog` already render those rows with the exact columns, formatting and Download button. Their table bodies + download handler will be extracted into reusable presentational components so we can render them inline (not in a `<Dialog>`).
+### 2) Raw/summary/graph buttons missing after replacing PDFs with XLSX using the same base names
+The frontend currently builds each file row from `case_files`, then tries to match artifacts by canonical filename. Your logs show it is matching against `SHABNAM_STORE.xlsx`, but the ZIP/artifact listing sample is dominated by `POI_*.xlsx`; with around 1130 artifacts, the current artifact fetch can also be affected by Supabase's default 1000-row query limit. That can cause raw/summary/sankey files near the end of the artifact list to be absent from the frontend adapter even though they exist in the actual ZIP/storage.
 
-## Changes
+There is also a rerun edge case: when old `.pdf` case file rows are deleted and new `.xlsx` rows with the same base names are added, artifact names may be produced from either the prior source inventory (`file_list.json`) or new upload names. Matching must tolerate same-base extension swaps without using unsafe substring matching.
 
-### 1) `src/components/app/FundTrailViewer.tsx`
+**Fix:** make the result artifact Edge Function paginate all `result_artifacts` rows for a result file, not just the default first 1000. Then harden frontend file matching to index exact canonical base names with extension-insensitive matching between original files and `raw_transactions_*`, `summary_*`, and per-file sankey artifacts. This preserves the existing “no substring matching” rule.
 
-- Add an optional prop `onNodeClick?: (payload: NodeClickPayload) => void`.
-- Inside the existing `message` listener, add a branch for `event.data?.type === "fundtrail:nodeClick"` that calls `onNodeClick?.(event.data.data)`.
-- Inside the existing iframe `addEventListener` block, also attach a `"fundtrail:nodeClick"` CustomEvent listener that calls `onNodeClick?.(customEvent.detail)`.
-- Log `console.log("Fund Trail Node Click received:", payload)` on receipt (per spec).
+### 3) Archive button placement
+The archive/unarchive control exists in the header actions, but the flex layout can visually separate it from Delete.
 
-### 2) New file `src/utils/beneficiaryExtraction.ts`
+**Fix:** wrap Archive/Unarchive and Delete in a compact right-aligned action group so Archive sits directly next to Delete.
 
-Pure async helpers extracted verbatim from `ExcelViewer.handleBeneficiaryClick`:
+## Implementation plan
 
-- `loadPoiTransactions(zipData, beneficiaryName, caches)` → returns `{ matchedFileName, transactions: POITransactionRow[] }`.
-- `loadRawTransactionsForOwner(zipData, beneficiaryName, ownerKey, aliases, caches)` → returns `{ matchedFileName, transactions: TransactionRow[] }`.
-- Includes the same sanitizer/normalizer/source-file fallback already in ExcelViewer. ExcelViewer is refactored to call these helpers so the logic stays single-sourced.
+1. **Database deletion fix**
+   - Add a Supabase migration replacing `public.delete_case_storage_files()`.
+   - In the trigger function, run cleanup in safe dependency order:
+     - enable storage delete bypass via `set_config('storage.allow_delete_query', 'true', true)`
+     - delete case/result/shared storage objects
+     - delete `result_artifacts` for the case
+     - set `jobs.result_file_id = NULL` for jobs on this case
+     - delete `result_files` for the case
+     - delete shared Fund Trail records and views
+   - Keep the existing trigger name and behavior; only fix ordering and missing dependency cleanup.
 
-### 3) New file `src/components/app/FundTrailDetailsPanel.tsx`
+2. **Result artifact pagination fix**
+   - Update `supabase/functions/get-result-artifacts/index.ts` to fetch artifacts in pages using `.range()` until all rows are returned.
+   - Apply optional `kinds` and `paths` filters to each paged query.
+   - Keep auth/access checks unchanged.
+   - Add logging for returned artifact count so future cases with 1000+ artifacts are diagnosable.
 
-Tabbed details panel rendered below the Fund Trail viewer.
+3. **Frontend matching hardening**
+   - In `CaseAnalysisResults.tsx`, make artifact lookup use strict canonical base-name equality:
+     - strip one known extension from both original file names and artifact base names
+     - strip prefixes like `raw_transactions_`, `raw_transactions_overall_`, `summary_`, and `sankey_`
+     - normalize case and non-alphanumeric separators
+   - Support `raw_transactions_overall_*` as preferred raw artifact when both overall and plain raw files exist.
+   - Keep prefix fallback only for long truncation cases, not general substring matching.
+   - Improve diagnostics to show counts of raw/summary/sankey artifacts loaded, not just the first POI entries.
 
-- Props: `payload | null` (latest click), `zipData`, plus cache setters/getters from parent.
-- Internal state: `tabs: Array<{ nodeId, entityName, payload, status: 'loading'|'ready'|'error', kind: 'poi'|'raw'|'empty', poiRows?, rawRows?, error? }>`, `activeNodeId`.
-- On new payload prop:
-  1. If a tab with same `nodeId` exists → just activate it (no refetch).
-  2. Else push a new tab (cap 10; evict oldest beyond that), set `loading`, kick off extraction:
-    - `connectedOwnerCount === 0` → `kind: 'empty'`, status `ready`.
-    - `connectedOwnerCount > 1` → call `loadPoiTransactions` → `kind: 'poi'`.
-    - `connectedOwnerCount === 1` → derive `ownerKey = ownerName || statementName || id` (strip extension), call `loadRawTransactionsForOwner` → `kind: 'raw'`. Pass aliases as empty (we have no Similar Names row in this flow).
-  3. De-dupe in-flight loads per `nodeId` (ref-based guard) so rapid clicks don't race.
-- Tab bar: horizontally scrollable, label truncated with `title` tooltip on full name, small `×` close button. Closing the active tab activates the previous (or next, or hides the panel).
-- Active tab content:
-  - `loading` → spinner.
-  - `error` → inline error message inside the tab body.
-  - `empty` → "No connected statements found for this entity".
-  - `poi` → reuses the POI table renderer (extracted from `POITransactionsDialog`), wrapped in a `max-h-[60vh] overflow-y-auto` container, with the same Download button (filename `POI_<entity>_transactions.csv` matching existing convention).
-  - `raw` → reuses the raw transactions table renderer (extracted from `BeneficiaryTransactionsDialog`), same scroll wrapper and Download button.
-- Active tab is styled with the design-system accent (matching the existing `TabsTrigger` look used elsewhere in this page).
+4. **Archive button placement**
+   - In `CaseDetail.tsx`, adjust the header actions so Archive/Unarchive and Delete render inside the same right-aligned `flex` group with no unrelated spacing between them.
 
-### 4) Refactor existing dialogs
-
-Split each of `BeneficiaryTransactionsDialog.tsx` and `POITransactionsDialog.tsx` into:
-
-- A `…TableView` component (table + toolbar + download handler) — pure, no `<Dialog>`.
-- The existing dialog wraps the `…TableView`, so the popup flow on Overall Beneficiaries is unchanged.
-The new `FundTrailDetailsPanel` uses the `…TableView` components directly.
-
-### 5) `src/pages/app/CaseAnalysisResults.tsx`
-
-- Add state `const [fundTrailClickPayload, setFundTrailClickPayload] = useState<NodeClickPayload | null>(null);`.
-- Pass `onNodeClick={setFundTrailClickPayload}` to both `<FundTrailViewer>` usages (tabs branch + single-graph branch).
-- Below the entire `Tabs`/single-graph block (still inside the `<CardContent>` of the Transaction Flow Analysis card), render:
-  ```tsx
-  <FundTrailDetailsPanel
-    payload={fundTrailClickPayload}
-    zipData={analysisData.zipData}
-    rawDataCache={rawDataCache}
-    poiDataCache={poiDataCache}
-    onCacheRawData={…}
-    onCachePOIData={…}
-  />
-  ```
-  Use the same cache maps already passed to `LazySummaryTableViewer` / `ExcelViewer` (they exist in this page).
-- Panel is hidden (`return null`) when there are zero tabs.
-
-### 6) Types
-
-Add `src/types/fundTrail.ts` with `NodeClickPayload` (exact shape from spec) and re-export from both `FundTrailViewer` and `FundTrailDetailsPanel`.
-
-## Out of scope
-
-- No changes to the Fund Trail HTML itself.
-- No changes to the Overall Beneficiaries popup behavior or any other flow.
-- No persistence of tabs across refresh.  
-  
-The only visible change for the user is that now this table appears below the HTML graph when they click on a Node
+5. **Validation**
+   - Run targeted checks for TypeScript/build-sensitive changes via the project’s automatic harness where available.
+   - Verify the delete path no longer conflicts with `jobs_result_file_id_fkey` by checking the migration logic against the FK order.
+   - Verify the matching logic handles `.pdf -> .xlsx` same-base reruns and 1000+ artifact result sets without relying on substring matching.
