@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { toast } from "@/hooks/use-toast";
 import { Share2, Loader2, Maximize2, Minimize2, Download, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
+import type { FundTrailNodeClickPayload } from "@/types/fundTrail";
 
 interface FundTrailViewerProps {
   htmlContent: string;
@@ -13,6 +14,7 @@ interface FundTrailViewerProps {
   onShare: () => void;
   className?: string;
   renderToolbar?: (toolbar: React.ReactNode) => React.ReactNode;
+  onNodeClick?: (payload: FundTrailNodeClickPayload) => void;
 }
 
 export default function FundTrailViewer({
@@ -21,6 +23,7 @@ export default function FundTrailViewer({
   onShare,
   className,
   renderToolbar,
+  onNodeClick,
 }: FundTrailViewerProps) {
   const [isSaving, setIsSaving] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -159,11 +162,18 @@ export default function FundTrailViewer({
           }
         }
       }
+      if (event.data?.type === "fundtrail:nodeClick") {
+        const payload = event.data.data as FundTrailNodeClickPayload | undefined;
+        if (payload) {
+          console.log("Fund Trail Node Click received:", payload);
+          onNodeClick?.(payload);
+        }
+      }
     };
 
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [saveViewMutation, isSaving]);
+  }, [saveViewMutation, isSaving, onNodeClick]);
 
   // Listen for CustomEvent from iframe (backward compatibility)
   useEffect(() => {
@@ -182,10 +192,20 @@ export default function FundTrailViewer({
       }
     };
 
+    const handleIframeNodeClick = (event: Event) => {
+      const customEvent = event as CustomEvent;
+      const payload = customEvent.detail as FundTrailNodeClickPayload | undefined;
+      if (payload) {
+        console.log("Fund Trail Node Click received:", payload);
+        onNodeClick?.(payload);
+      }
+    };
+
     const attachListener = () => {
       try {
         if (iframe.contentWindow) {
           iframe.contentWindow.addEventListener("fundtrail:save", handleIframeSave);
+          iframe.contentWindow.addEventListener("fundtrail:nodeClick", handleIframeNodeClick);
         }
       } catch (e) {}
     };
@@ -198,10 +218,11 @@ export default function FundTrailViewer({
       try {
         if (iframe.contentWindow) {
           iframe.contentWindow.removeEventListener("fundtrail:save", handleIframeSave);
+          iframe.contentWindow.removeEventListener("fundtrail:nodeClick", handleIframeNodeClick);
         }
       } catch (e) {}
     };
-  }, [saveViewMutation, isSaving, iframeKey]);
+  }, [saveViewMutation, isSaving, iframeKey, onNodeClick]);
 
   // Fullscreen handling
   const toggleFullscreen = () => {
