@@ -1797,6 +1797,7 @@ export default function CaseAnalysisResults() {
                             onShare={openFundTrailShare}
                             className="h-[80vh]"
                             renderToolbar={(toolbar) => toolbar}
+                            onNodeClick={setFundTrailClickPayload}
                           />
                         </TabsContent>
                       )}
@@ -1841,6 +1842,7 @@ export default function CaseAnalysisResults() {
                       caseId={id!}
                       onShare={openFundTrailShare}
                       className="h-[80vh]"
+                      onNodeClick={setFundTrailClickPayload}
                     />
                   );
                 }
