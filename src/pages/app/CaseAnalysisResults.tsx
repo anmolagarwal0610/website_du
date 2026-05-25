@@ -151,6 +151,33 @@ export default function CaseAnalysisResults() {
 
   // State for Fund Trail share dialog
   const [shareFundTrailOpen, setShareFundTrailOpen] = useState(false);
+  const [shareFundTrailHtml, setShareFundTrailHtml] = useState<string | null>(null);
+
+  // Capture the fully-hydrated Fund Trail iframe HTML at share time.
+  // The backend's fund_trail_main.html relies on the parent app to inject
+  // its dataset via postMessage; the raw ZIP entry alone renders empty when
+  // opened standalone. Reading the live iframe DOM gives us the hydrated copy
+  // (the iframe uses sandbox="allow-scripts allow-same-origin" so the parent
+  // can access contentDocument). Falls back to the raw ZIP HTML if capture
+  // fails for any reason.
+  const openFundTrailShare = useCallback(() => {
+    try {
+      const iframe = document.querySelector(
+        'iframe[title="Fund Trail Analysis"]',
+      ) as HTMLIFrameElement | null;
+      const doc = iframe?.contentDocument;
+      if (doc?.documentElement) {
+        const html = "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+        setShareFundTrailHtml(html);
+      } else {
+        setShareFundTrailHtml(null);
+      }
+    } catch (e) {
+      console.warn("[Share] Failed to capture live Fund Trail HTML, falling back to ZIP entry:", e);
+      setShareFundTrailHtml(null);
+    }
+    setShareFundTrailOpen(true);
+  }, []);
 
   // Grouping overrides state for name merge/demerge
   const [groupingOverrides, setGroupingOverrides] = useState<{
@@ -570,6 +597,16 @@ export default function CaseAnalysisResults() {
           newZip.file("merge_config.json", JSON.stringify(dbMergeConfig, null, 2));
           console.log("📋 Forwarding merge_config from cases.merge_config (DB fallback)");
         }
+      }
+
+      // Always forward file_list.json verbatim if it existed in the previous
+      // result ZIP, so the backend keeps the canonical file inventory across
+      // every rerun (Apply Changes path).
+      const prevFileList = analysisData.zipData.file("file_list.json");
+      if (prevFileList) {
+        const fileListBytes = await prevFileList.async("arraybuffer");
+        newZip.file("file_list.json", fileListBytes);
+        console.log("📋 Forwarding file_list.json from previous result ZIP");
       }
 
       // Always include the latest timeline_config.json:
@@ -1753,7 +1790,7 @@ export default function CaseAnalysisResults() {
                           <FundTrailViewer
                             htmlContent={analysisData.fundTrailHtml!}
                             caseId={id!}
-                            onShare={() => setShareFundTrailOpen(true)}
+                            onShare={openFundTrailShare}
                             className="h-[80vh]"
                             renderToolbar={(toolbar) => toolbar}
                           />
@@ -1798,7 +1835,7 @@ export default function CaseAnalysisResults() {
                     <FundTrailViewer
                       htmlContent={analysisData.fundTrailHtml!}
                       caseId={id!}
-                      onShare={() => setShareFundTrailOpen(true)}
+                      onShare={openFundTrailShare}
                       className="h-[80vh]"
                     />
                   );
@@ -2343,9 +2380,12 @@ export default function CaseAnalysisResults() {
       {analysisData.fundTrailHtml && (
         <ShareFundTrailDialog
           open={shareFundTrailOpen}
-          onOpenChange={setShareFundTrailOpen}
+          onOpenChange={(open) => {
+            setShareFundTrailOpen(open);
+            if (!open) setShareFundTrailHtml(null);
+          }}
           caseId={id!}
-          fundTrailHtml={analysisData.fundTrailHtml}
+          fundTrailHtml={shareFundTrailHtml || analysisData.fundTrailHtml}
         />
       )}
 

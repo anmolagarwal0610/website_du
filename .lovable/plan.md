@@ -1,91 +1,139 @@
-# Why the buttons disappear — root-cause analysis
+## 1) Archive / Unarchive flow
 
-The results page draws one row per entry in `case_files` and, for each, looks for three artifacts inside the result ZIP:
+### Current state
 
-- `raw_transactions_{base}.xlsx` — Raw button
-- `summary_{base}.xlsx` — Summary button
-- `poi_flows_per_file_sankeys/sankey_{base}.{ext}.html` — Graph button
+- `updateCaseStatus(caseId, 'Archived')` exists in `src/api/cases.ts` and is wired only from the `CaseListView` dropdown.
+- `'Archived'` is already in `CaseStatus`. The dropdown always shows "Archive" even when the case is already archived.
+- No UI on the case preview page (`CaseDetail.tsx`) to archive.
 
-Matching lives in `src/pages/app/CaseAnalysisResults.tsx` (lines ~1090–1160):
-- Raw / Summary use **exact case-insensitive** match on the base name.
-- Graph uses a **normalized** match (lowercased, all non-alphanumerics stripped).
+### Changes
 
-The mismatch comes from a split in our upload pipeline (`src/lib/uploadInput.ts`):
-- The **ZIP entry** is added with the **original** filename → backend uses original to name `raw_transactions_*`, `summary_*`, `sankey_*`.
-- The **DB row** in `case_files` is inserted with the **sanitized** filename (spaces/`[]{}^%\`><~#|` → `_`, collapsed, trimmed).
+**a. New helper `restoreCaseStatus(caseId)` in `src/api/cases.ts**`
 
-So `originalFile.file_name` (sanitized) often does not match the backend-produced base (original). That breaks the exact match (Raw/Summary) and, for long names, even the normalized match (Graph), because the backend truncates extremely long filenames to stay under the filesystem 255-char limit while the DB row keeps the long name.
+- Reads the case row; picks the restore target:
+  - `Ready` if `result_zip_url` is set OR a secure result file exists,
+  - else `Review` if `hitl_stage` is set / CSVs exist,
+  - else `Draft`.
+- Calls `updateCaseStatus(caseId, target)`.
+- Keeps logic in one place so list view + detail view share it.
 
-## Top 10 candidate causes
+**b. `CaseListView.tsx` dropdown**
 
-1. DB stores sanitized name, ZIP ships original name → backend artifact names ≠ `originalFile.file_name`.
-2. Backend truncates very long artifact filenames; frontend compares full untruncated base → no normalized match either.
-3. Parentheses / `(1)` style suffix preserved by `sanitizeFilename` but sometimes stripped by backend's own slugger.
-4. Spaces in original filename converted to `_` by DB sanitizer but kept as spaces in ZIP entry → backend output may use either.
-5. Multi-file uploads where some files were pre-existing (`preExisting=true`) and re-added with different casing/sanitization, leaving stale `case_files` rows for the new run.
-6. `addFiles` inserts duplicates instead of replacing on re-run, so rows reference an older sanitized name that no longer matches new artifacts.
-7. Sankey folder path: backend nests under `poi_flows_per_file_sankeys/` but ZIP may also have `sankey_*.html` at root in some runs — current parser only reads the folder.
-8. Sankey filename embeds the extension (`sankey_FOO.xlsx.html`); for PDFs backend produces `sankey_FOO.pdf.html` — the `.replace(/\.(xlsx|pdf|csv)$/i, "")` only strips one trailing ext, which fails when the filename itself contains a dot (e.g. `... (1).pdf` → key becomes `... (1)` and the normalized lookup still works, but exact-key lookup fails).
-9. `lastSeen`/cache: stale cached `analysisData` from a previous run still rendered after a re-run.
-10. Artifact-zip adapter (`tryOpenArtifactZip`) returns a different key shape than legacy ZIP, so the same matcher behaves differently between the two storage backends.
+- Replace single "Archive" item with a conditional item:
+  - If `caseItem.status === 'Archived'` → "Unarchive" (calls `restoreCaseStatus`).
+  - Else → "Archive" (existing path).
+- Update toast strings (`cases.caseUnarchived`, `cases.caseUnarchivedDesc`, `cases.unarchive`, `cases.unarchiveError`) and add them to `en.json` and `hi.json`.
+- Keep the page reload after action (matches existing pattern).
 
-## Two most probable causes (and why)
+**c. `CaseDetail.tsx` header — new subtle Archive/Unarchive icon button**
 
-**A. DB-vs-ZIP filename divergence (causes 1 + 4 + 3).**
-Reproduces both reports:
-- The long PDF (`Account_Statement…_(1).pdf`) sanitized to almost the same name, so Raw/Summary exact-match still worked, but the very long base exceeded the backend's safe length for the nested `sankey_*.html` path and that file was renamed/truncated, breaking even the normalized Graph match.
-- The 8-PDF run had filenames with spaces/specials that the DB sanitized but the backend kept (or vice-versa), so every row failed exact match → no Raw/Summary/Graph buttons, even though the ZIP contained everything.
+- Insert directly to the left of the existing Trash icon (same `variant="ghost" size="icon" opacity-60 hover:opacity-100` styling so it reads as subtle).
+- Icon: `Archive` from `lucide-react` when not archived; `ArchiveRestore` when archived.
+- Tooltip: "Archive Case" / "Unarchive Case".
+- Wraps in the same `TooltipProvider/Tooltip` block so spacing matches.
+- On click → call `updateCaseStatus(id, 'Archived')` or `restoreCaseStatus(id)`, show a toast, then `setCase(prev => ({ ...prev, status: newStatus }))` so the badge updates without a hard reload.
+- No layout/UI shifts elsewhere.
 
-**B. Backend truncation of very long artifact paths (cause 2 + 8).**
-Independently explains why the single long-name PDF lost only the Graph button while keeping Raw/Summary: nested path `poi_flows_per_file_sankeys/sankey_<very-long>.pdf.html` is closer to the 255-char limit than top-level `raw_transactions_<very-long>.xlsx`, so only the sankey filename gets shortened.
+### Why no DB migration
 
-# Fix strategy (no behavior changes elsewhere)
+- We rely on the existing `cases.status` field — no schema change is needed. `restoreCaseStatus` infers the target from columns that already exist.
 
-Goal: make the frontend matcher tolerant to (a) sanitization differences and (b) backend truncation, without touching the upload pipeline, backend, or any other flow.
+---
 
-### 1. Single source of truth for the comparison key
-Introduce one helper used by **all three** lookups (Raw, Summary, Sankey):
+## 2) Share Fund Trail — RCA + fix
 
-```text
-canonicalKey(name):
-  strip trailing .pdf/.xlsx/.xls/.csv (case-insensitive, once)
-  lowercase
-  replace any run of [^a-z0-9] with ""   // unifies spaces, _, -, (, ), .
+### Symptoms
+
+- Clicking the Share button on the Transaction Flow Analysis section, copying the link, opening in a new tab → diagram renders empty.
+- Used to work earlier.
+
+### Root cause analysis
+
+`src/components/app/ShareFundTrailDialog.tsx` uploads whatever the page passes in `fundTrailHtml`. The page (`CaseAnalysisResults.tsx` line 806) sets:
+
+```ts
+parsedData.fundTrailHtml = await zipData.file("fund_trail_main.html").async("text");
 ```
 
-Apply to:
-- `originalFile.file_name` (DB / sanitized)
-- The base extracted from `raw_transactions_*`, `summary_*`
-- The sankey key extracted from `poi_flows_per_file_sankeys/sankey_*.html`
+This is the **raw template HTML straight from the result ZIP**, not the current rendered iframe state. Two things broke it:
 
-This alone fixes the 8-PDF "nothing shows" case and the parenthesis/space variants.
+1. **The backend's `fund_trail_main.html` no longer ships with the data inlined.** The interactive viewer in the app (`FundTrailViewer.tsx`) hydrates the iframe via `postMessage` using cached data from the parent (see memory note `features/fund-trail-view-persistence` and the `getFundTrailViewData` API). The standalone HTML, when loaded outside the app, has no parent to message → empty diagram.
+2. The shared page (`src/pages/SharedFundTrail.tsx`) renders the HTML inside an iframe with `sandbox="allow-scripts"` — no access to `localStorage`/parent — so even a self-bootstrapping HTML cannot read app state.
 
-### 2. Length-tolerant fallback for truncation
-After the exact canonical-key compare fails, attempt a **prefix** match:
-- If `zipKey.startsWith(originalKey)` **or** `originalKey.startsWith(zipKey)` **and** the shorter side is at least, say, 32 chars (avoid false positives on short names), accept it.
-- Only one zip artifact may match a given original; if more than one candidate matches, prefer the longest common prefix to keep determinism.
+The previous version worked because the backend used to inline the dataset into `fund_trail_main.html`; the new flow externalises that data and relies on the live app to inject it.
 
-This recovers the long-filename Graph button without affecting short-name cases.
+### Fix strategy
 
-### 3. Sankey extension stripping is one-shot today
-Switch the sankey-key derivation to use the same `canonicalKey()` helper instead of the ad-hoc `.replace(/\.(xlsx|pdf|csv)$/i, "")` chain so embedded dots in filenames (`Foo (1).pdf`) no longer poison the key.
+Capture the **fully-hydrated** HTML at share time, not the raw ZIP entry.
 
-### 4. Diagnostics (cheap, dev-only)
-When a row ends up with all three fields `null`, `console.warn` once with `originalFile.file_name`, the computed canonical key, and the first few zip basenames — so the next regression is one log line away.
+- In `FundTrailViewer.tsx`, expose an existing-or-new `getFullHtml()` method via the same `postMessage` channel already used for `getFundTrailViewData`. The iframe responds with `document.documentElement.outerHTML` (which now contains the injected dataset as a `<script>` tag added during hydration) plus any required JSON blobs serialised inline.
+- In `CaseAnalysisResults.tsx`, when the user clicks Share:
+  1. Ask the live iframe for its hydrated HTML (await one round-trip).
+  2. Pass that string as `fundTrailHtml` to `ShareFundTrailDialog`.
+  3. Fall back to the raw ZIP HTML only if the iframe is not mounted (degraded but no worse than today).
+- No change to the `create-fund-trail-share` edge function or `SharedFundTrail.tsx` is required — they already accept arbitrary HTML.
 
-### 5. Out of scope on purpose
-- No changes to `uploadInput.ts` (don't risk breaking add-files / passwords / pre-existing-file flows).
-- No changes to backend or to `case_files` insertion (don't risk RLS / page-counting / mismatch-alert flows).
-- No changes to the Graph / Raw / Summary viewers themselves; we only change which zip entry is handed to them.
+Validation: create a share, open in incognito, confirm the diagram renders and is interactive.
+
+---
+
+## 3) Forward `file_list.json` on every rerun
+
+### Current state
+
+- Result ZIPs now contain `file_list.json`. It is not extracted/forwarded on rerun.
+- Two rerun paths exist:
+  - **Add or Remove Files** → `src/pages/app/CaseUpload.tsx` (`handleStartAnalysis`, around lines 530–730). Already extracts and re-emits `grouping_logic.json`, `merge_config.json`, `timeline_config.json`, `header_mapping.json` into `configFiles`.
+  - **Apply Changes on results page** → `src/pages/app/CaseAnalysisResults.tsx` (`handleApplyChanges`, around lines 472–597). Already re-emits `grouping_logic.json`, `merge_config.json`, `timeline_config.json` into `newZip`.
+
+### Changes
+
+**a. `CaseUpload.tsx` (Add/Remove Files path)**
+
+- In `loadPreExistingFiles` (alongside the grouping_logic extraction at ~L534), also extract `file_list.json` from the previous result ZIP and store in a new `existingFileList` state.
+- In `handleStartAnalysis`, when `isAddFilesMode && existingFileList`, push a `file_list.json` `File` into `configFiles` exactly like `grouping_logic.json`.
+
+**b. `CaseAnalysisResults.tsx` (Apply Changes path)**
+
+- In `handleApplyChanges`, after the existing `merge_config.json` forwarding block (~L573), do the same for `file_list.json`:
+  ```ts
+  const prevFileList = analysisData.zipData.file("file_list.json");
+  if (prevFileList) {
+    const bytes = await prevFileList.async("arraybuffer");
+    newZip.file("file_list.json", bytes);
+  }
+  ```
+- Verbatim pass-through; no parsing.
+
+### Notes
+
+- No backend / edge-function / DB changes needed — backend already consumes config JSONs from the uploaded ZIP.
+- No UI changes; this is a silent payload addition.
+
+---
+
+## Validation checklist (manual QA after build)
+
+1. **Archive/Unarchive**
+  - On list view: archive a Ready case → moves to Archived; dropdown now shows "Unarchive"; clicking restores it to Ready (case opens normally).
+  - On case detail: the new Archive icon appears left of the Trash icon, same subtle styling. Clicking it toggles archive/unarchive without breaking other actions (delete still works).
+2. **Share Fund Trail**
+  - Open a Ready case → Transaction Flow Analysis → Share → copy link → open in incognito → diagram renders with data and is interactive.
+3. **Rerun `file_list.json` forwarding**
+  - Add or Remove Files rerun: inspect the assembled ZIP in DevTools network panel or backend logs — `file_list.json` is present.
+  - Apply Changes rerun on results page: same check, `file_list.json` is present.
+4. Existing flows unchanged: file upload, mapping, grouping edits, timeline edits, delete, KPIs, mismatch alerts, secure download, notifications.
+
+---
 
 ## Files to touch
-- `src/pages/app/CaseAnalysisResults.tsx` — replace the three matcher blocks (~lines 1013–1041 and 1090–1160) with `canonicalKey` + prefix fallback. Single function, ~25 lines.
 
-## Validation checklist
-- Existing case with short filenames (`aa.pdf`) — Raw/Summary/Graph still appear.
-- Reopen the long-name PDF case — Graph button now appears alongside Raw/Summary.
-- Reopen the 8-PDF case — all three buttons appear for every row.
-- Cases with `(1)`, spaces, mixed case in original names — all three buttons appear.
-- Re-run via "Add or Remove Files" — buttons still appear after the new ZIP arrives.
-- Artifact-zip path (`tryOpenArtifactZip`) — same matcher runs, so behavior is consistent.
-- No console errors; the `Files Processed` KPI, mismatch-alert, and report-data flows are untouched.
+- `src/api/cases.ts` — add `restoreCaseStatus`.
+- `src/components/app/CaseListView.tsx` — conditional Archive/Unarchive item.
+- `src/pages/app/CaseDetail.tsx` — add Archive/Unarchive icon button; update local state on action.
+- `src/components/app/FundTrailViewer.tsx` — add `getFullHtml` postMessage handler.
+- `src/pages/app/CaseAnalysisResults.tsx` — request hydrated HTML before opening share dialog; forward `file_list.json` in `handleApplyChanges`.
+- `src/pages/app/CaseUpload.tsx` — extract + forward `file_list.json` in Add/Remove Files mode.
+- `src/i18n/locales/en.json`, `src/i18n/locales/hi.json` — add unarchive strings.
+
+No DB migration. No backend / edge-function changes.
