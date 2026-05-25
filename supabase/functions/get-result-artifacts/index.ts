@@ -95,15 +95,31 @@ serve(async (req) => {
       });
     }
 
-    let query = supabase
-      .from("result_artifacts")
-      .select("kind, path, size_bytes, sha256")
-      .eq("result_file_id", rf.id);
-    if (kinds && kinds.length > 0) query = query.in("kind", kinds);
-    if (paths && paths.length > 0) query = query.in("path", paths);
+    // Paginate to bypass PostgREST's default 1000-row cap. Result sets with
+    // 1000+ artifacts (e.g. cases with many raw_transactions_/POI_/sankey
+    // entries) were previously truncated, causing the frontend to "lose"
+    // raw/summary/sankey buttons even though the files existed in storage.
+    const PAGE_SIZE = 1000;
+    const artifacts: Array<{ kind: string; path: string; size_bytes: number | null; sha256: string | null }> = [];
+    let offset = 0;
+    while (true) {
+      let query = supabase
+        .from("result_artifacts")
+        .select("kind, path, size_bytes, sha256")
+        .eq("result_file_id", rf.id)
+        .order("path", { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1);
+      if (kinds && kinds.length > 0) query = query.in("kind", kinds);
+      if (paths && paths.length > 0) query = query.in("path", paths);
 
-    const { data: artifacts, error: artErr } = await query;
-    if (artErr) throw artErr;
+      const { data: page, error: artErr } = await query;
+      if (artErr) throw artErr;
+      if (!page || page.length === 0) break;
+      artifacts.push(...page);
+      if (page.length < PAGE_SIZE) break;
+      offset += PAGE_SIZE;
+    }
+    console.log(`[get-result-artifacts] case=${caseId} fetched ${artifacts.length} artifact rows`);
 
     if (!artifacts || artifacts.length === 0) {
       return new Response(JSON.stringify({ artifacts: [], notFound: true }), {
