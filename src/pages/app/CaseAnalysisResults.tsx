@@ -153,6 +153,32 @@ export default function CaseAnalysisResults() {
   const [shareFundTrailOpen, setShareFundTrailOpen] = useState(false);
   const [shareFundTrailHtml, setShareFundTrailHtml] = useState<string | null>(null);
 
+  // Capture the fully-hydrated Fund Trail iframe HTML at share time.
+  // The backend's fund_trail_main.html relies on the parent app to inject
+  // its dataset via postMessage; the raw ZIP entry alone renders empty when
+  // opened standalone. Reading the live iframe DOM gives us the hydrated copy
+  // (the iframe uses sandbox="allow-scripts allow-same-origin" so the parent
+  // can access contentDocument). Falls back to the raw ZIP HTML if capture
+  // fails for any reason.
+  const openFundTrailShare = useCallback(() => {
+    try {
+      const iframe = document.querySelector(
+        'iframe[title="Fund Trail Analysis"]',
+      ) as HTMLIFrameElement | null;
+      const doc = iframe?.contentDocument;
+      if (doc?.documentElement) {
+        const html = "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+        setShareFundTrailHtml(html);
+      } else {
+        setShareFundTrailHtml(null);
+      }
+    } catch (e) {
+      console.warn("[Share] Failed to capture live Fund Trail HTML, falling back to ZIP entry:", e);
+      setShareFundTrailHtml(null);
+    }
+    setShareFundTrailOpen(true);
+  }, []);
+
   // Grouping overrides state for name merge/demerge
   const [groupingOverrides, setGroupingOverrides] = useState<{
     cross_file: Record<string, PendingClusterState>;
