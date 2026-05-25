@@ -18,7 +18,7 @@ import {
 import StatusBadge from "./StatusBadge";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { getCaseFiles, updateCaseStatus } from "@/api/cases";
+import { getCaseFiles, updateCaseStatus, restoreCaseStatus } from "@/api/cases";
 import type { CaseRecord } from "@/api/cases";
 import { toast } from "@/hooks/use-toast";
 
@@ -153,28 +153,51 @@ export default function CaseListView({ cases }: CaseListViewProps) {
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          try {
-                            await updateCaseStatus(caseItem.id, 'Archived');
-                            toast({
-                              title: t('cases.caseArchived'),
-                              description: t('cases.caseArchivedDesc'),
-                            });
-                            // Trigger a page refresh to update the cases list
-                            window.location.reload();
-                          } catch (error) {
-                            toast({
-                              title: t('errors.error'),
-                              description: t('cases.archiveError'),
-                              variant: "destructive",
-                            });
-                          }
-                        }}
-                      >
-                        {t('cases.archive')}
-                      </DropdownMenuItem>
+                      {caseItem.status === 'Archived' ? (
+                        <DropdownMenuItem
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                              await restoreCaseStatus(caseItem.id);
+                              toast({
+                                title: t('cases.caseUnarchived'),
+                                description: t('cases.caseUnarchivedDesc'),
+                              });
+                              window.location.reload();
+                            } catch (error) {
+                              toast({
+                                title: t('errors.error'),
+                                description: t('cases.unarchiveError'),
+                                variant: "destructive",
+                              });
+                            }
+                          }}
+                        >
+                          {t('cases.unarchive')}
+                        </DropdownMenuItem>
+                      ) : (
+                        <DropdownMenuItem
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                              await updateCaseStatus(caseItem.id, 'Archived');
+                              toast({
+                                title: t('cases.caseArchived'),
+                                description: t('cases.caseArchivedDesc'),
+                              });
+                              window.location.reload();
+                            } catch (error) {
+                              toast({
+                                title: t('errors.error'),
+                                description: t('cases.archiveError'),
+                                variant: "destructive",
+                              });
+                            }
+                          }}
+                        >
+                          {t('cases.archive')}
+                        </DropdownMenuItem>
+                      )}
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>
