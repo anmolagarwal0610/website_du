@@ -629,6 +629,14 @@ export default function CaseUpload() {
         console.log('📋 Including grouping_logic.json in config files');
       }
 
+      // Forward file_list.json from previous result ZIP (Add/Remove Files mode).
+      if (isAddFilesMode && existingFileList) {
+        const fileListBlob = new Blob([existingFileList], { type: 'application/json' });
+        const fileListFile = new File([fileListBlob], 'file_list.json', { type: 'application/json' });
+        configFiles.push(fileListFile);
+        console.log('📋 Including file_list.json in config files');
+      }
+
       // Include header_mapping.json for files with manual mappings
       const mappedFiles = files.filter(f => f.headerStatus === 'mapped' && f.columnMapping && f.headerRowIndex !== undefined);
       if (mappedFiles.length > 0) {
