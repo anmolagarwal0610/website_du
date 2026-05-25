@@ -1907,6 +1907,18 @@ export default function CaseAnalysisResults() {
                 }
                 return null;
               })()}
+              <FundTrailDetailsPanel
+                payload={fundTrailClickPayload}
+                zipData={analysisData.zipData}
+                rawDataCache={analysisData.rawDataMap}
+                poiDataCache={analysisData.poiDataMap}
+                onCacheRawData={(fileName, data) => {
+                  analysisData.rawDataMap.set(fileName, data);
+                }}
+                onCachePOIData={(fileName, data) => {
+                  analysisData.poiDataMap.set(fileName, data);
+                }}
+              />
             </CardContent>
           </Card>
         )}
