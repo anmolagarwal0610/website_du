@@ -787,16 +787,47 @@ export default function CaseUpload() {
       const skipFileInsertion = isAddFilesMode;
 
       // ── STEP A: Delete removed pre-existing files FIRST (before additions) ──
-      if (isAddFilesMode && originalDbFiles.length > 0) {
+      if (isAddFilesMode && originalPreExistingFiles.length > 0) {
         try {
           const currentPreExistingBaseNames = files
             .filter(f => f.isPreExisting)
             .map(f => getFileBaseName(f.name));
-          
-          const dbFilesToDelete = originalDbFiles.filter(dbFileName => 
-            !currentPreExistingBaseNames.includes(getFileBaseName(dbFileName))
+
+          // Only consider files that the user actually saw in the UI as removable.
+          // Files in originalDbFiles that never surfaced as a pre-existing item
+          // (e.g. merge sub-files, or files for which the prior result ZIP did
+          // not emit a raw_transactions_*.xlsx entry) MUST be left untouched —
+          // otherwise repeated Add/Remove cycles silently wipe the user's
+          // original uploads.
+          const originalPreExistingBaseNames = new Set(
+            originalPreExistingFiles.map(n => getFileBaseName(n)),
           );
-          
+          const dbFilesToDelete = originalDbFiles.filter(dbFileName => {
+            const base = getFileBaseName(dbFileName);
+            return (
+              originalPreExistingBaseNames.has(base) &&
+              !currentPreExistingBaseNames.includes(base)
+            );
+          });
+
+          console.log(
+            `🔎 Add/Remove diff — originalDb=${originalDbFiles.length}, ` +
+            `originalPreExisting=${originalPreExistingFiles.length}, ` +
+            `currentPreExisting=${currentPreExistingBaseNames.length}, ` +
+            `toDelete=${dbFilesToDelete.length}`,
+            { dbFilesToDelete }
+          );
+
+          // Safety guard: refuse to wipe everything in a single run.
+          if (
+            dbFilesToDelete.length > 0 &&
+            dbFilesToDelete.length >= originalDbFiles.length
+          ) {
+            throw new Error(
+              "Aborting: this would delete every file on the case. Please re-load the page and try again.",
+            );
+          }
+
           if (dbFilesToDelete.length > 0) {
             console.log(`🗑️ Deleting ${dbFilesToDelete.length} removed files BEFORE additions:`, dbFilesToDelete);
             for (const fileName of dbFilesToDelete) {
@@ -806,7 +837,9 @@ export default function CaseUpload() {
           }
         } catch (deleteError) {
           console.error("Failed to delete removed files:", deleteError);
-          throw new Error("Failed to remove files. Please try again.");
+          throw deleteError instanceof Error
+            ? deleteError
+            : new Error("Failed to remove files. Please try again.");
         }
       }
 
