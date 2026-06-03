@@ -555,31 +555,31 @@ export default function CaseDetail() {
                     </Tooltip>
                   </TooltipProvider>
                 )}
+                {/* Continue Analysis for Draft cases with files */}
+                {case_.status === 'Draft' && files.length > 0 && (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => navigate(`/app/cases/${case_.id}/upload`)}
+                    className="gap-2"
+                  >
+                    <Upload className="h-4 w-4" />
+                    {t('caseDetail.continueAnalysis')}
+                  </Button>
+                )}
+                {/* Add Files for Draft cases with no files */}
+                {case_.status === 'Draft' && files.length === 0 && (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    onClick={() => navigate(`/app/cases/${case_.id}/upload`)}
+                    className="gap-2"
+                  >
+                    <FilePlus className="h-4 w-4" />
+                    {t('caseDetail.addFiles')}
+                  </Button>
+                )}
               </div>
-              {/* Continue Analysis for Draft cases with files */}
-              {case_.status === 'Draft' && files.length > 0 && (
-                <Button
-                  variant="default"
-                  size="sm"
-                  onClick={() => navigate(`/app/cases/${case_.id}/upload`)}
-                  className="gap-2"
-                >
-                  <Upload className="h-4 w-4" />
-                  {t('caseDetail.continueAnalysis')}
-                </Button>
-              )}
-              {/* Add Files for Draft cases with no files */}
-              {case_.status === 'Draft' && files.length === 0 && (
-                <Button
-                  variant="default"
-                  size="sm"
-                  onClick={() => navigate(`/app/cases/${case_.id}/upload`)}
-                  className="gap-2"
-                >
-                  <FilePlus className="h-4 w-4" />
-                  {t('caseDetail.addFiles')}
-                </Button>
-              )}
             </CardTitle>
           </CardHeader>
           <CardContent>

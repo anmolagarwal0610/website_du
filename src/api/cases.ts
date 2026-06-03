@@ -116,9 +116,22 @@ export const createCase = async (payload: {
 };
 
 export const updateCaseStatus = async (caseId: string, status: CaseStatus) => {
+  // When archiving, remember the prior status so unarchive can restore it exactly.
+  const updatePayload: Record<string, any> = { status };
+  if (status === "Archived") {
+    const { data: current } = await supabase
+      .from("cases")
+      .select("status")
+      .eq("id", caseId)
+      .maybeSingle();
+    const currentStatus = (current as any)?.status as CaseStatus | undefined;
+    if (currentStatus && currentStatus !== "Archived") {
+      updatePayload.pre_archive_status = currentStatus;
+    }
+  }
   const { data, error } = await supabase
     .from("cases")
-    .update({ status: status as any }) // Cast to bypass type until DB types regenerate
+    .update(updatePayload as any)
     .eq("id", caseId)
     .select()
     .maybeSingle();
@@ -131,20 +144,31 @@ export const updateCaseStatus = async (caseId: string, status: CaseStatus) => {
 export const restoreCaseStatus = async (caseId: string) => {
   const { data: row, error: fetchErr } = await supabase
     .from("cases")
-    .select("result_zip_url, csv_zip_url, hitl_stage")
+    .select("result_zip_url, csv_zip_url, hitl_stage, pre_archive_status")
     .eq("id", caseId)
     .maybeSingle();
   if (fetchErr) throw fetchErr;
 
   let target: CaseStatus = "Draft";
   const r = row as any;
-  if (r?.result_zip_url) {
+  const validStatuses: CaseStatus[] = ["Draft", "Processing", "Ready", "Failed", "Timeout", "Review"];
+  if (r?.pre_archive_status && validStatuses.includes(r.pre_archive_status)) {
+    target = r.pre_archive_status as CaseStatus;
+  } else if (r?.result_zip_url) {
     target = "Ready";
   } else if (r?.hitl_stage || r?.csv_zip_url) {
     target = "Review";
   }
 
-  return updateCaseStatus(caseId, target);
+  // Restore status and clear the pre_archive_status snapshot.
+  const { data, error } = await supabase
+    .from("cases")
+    .update({ status: target, pre_archive_status: null } as any)
+    .eq("id", caseId)
+    .select()
+    .maybeSingle();
+  if (error) throw error;
+  return data as CaseRecord | null;
 };
 
 export const updateCaseWithResults = async (caseId: string, resultZipUrl: string) => {
