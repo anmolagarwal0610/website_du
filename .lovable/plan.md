@@ -1,54 +1,57 @@
-## Root cause assessment
+## 1. Real-time archive/unarchive in "View All Cases"
 
-### 1) Delete Case fails on some cases
-The failing case has a `jobs.result_file_id -> result_files.id` foreign key. The existing `delete_case_storage_files()` trigger deletes `result_files` before clearing/deleting the referencing `jobs` rows, so Postgres blocks the delete with `23503`.
+`CaseListView.tsx` currently calls `window.location.reload()` after toggling status, which is what triggers the slow full-page refresh. `Cases.tsx` already subscribes to Realtime UPDATE events on `cases` and patches local state in-place — so the reload is redundant.
 
-**Fix:** update the database cleanup function so case deletion first clears `jobs.result_file_id` for the case, then deletes `result_artifacts`, `result_files`, shared Fund Trail rows, storage objects, and finally lets normal `ON DELETE CASCADE` remove case child rows.
+- Remove the `window.location.reload()` in both Archive and Unarchive `DropdownMenuItem` handlers in `src/components/app/CaseListView.tsx`.
+- The Realtime channel in `Cases.tsx` will update the row automatically (status badge changes immediately). Keep the toast.
 
-### 2) Raw/summary/graph buttons missing after replacing PDFs with XLSX using the same base names
-The frontend currently builds each file row from `case_files`, then tries to match artifacts by canonical filename. Your logs show it is matching against `SHABNAM_STORE.xlsx`, but the ZIP/artifact listing sample is dominated by `POI_*.xlsx`; with around 1130 artifacts, the current artifact fetch can also be affected by Supabase's default 1000-row query limit. That can cause raw/summary/sankey files near the end of the artifact list to be absent from the frontend adapter even though they exist in the actual ZIP/storage.
+## 2. CaseDetail header + Files-card button layout
 
-There is also a rerun edge case: when old `.pdf` case file rows are deleted and new `.xlsx` rows with the same base names are added, artifact names may be produced from either the prior source inventory (`file_list.json`) or new upload names. Matching must tolerate same-base extension swaps without using unsafe substring matching.
+In `src/pages/app/CaseDetail.tsx`:
 
-**Fix:** make the result artifact Edge Function paginate all `result_artifacts` rows for a result file, not just the default first 1000. Then harden frontend file matching to index exact canonical base names with extension-insensitive matching between original files and `raw_transactions_*`, `summary_*`, and per-file sankey artifacts. This preserves the existing “no substring matching” rule.
+- The header section already wraps Archive + Delete in a single `flex items-center gap-1` group — that part is correct. (Visual issue is only on the Files card.)
+- The Files card `CardTitle` has `justify-between` with **three** sibling children, which pushes the middle group (Download All + Add/Remove) into the center. Restructure so there are only two siblings:
+  - Left: `FileText` + label.
+  - Right: a single flex group containing — in order — Download All, Add or Remove Files, Continue Analysis, Add Files. Move the two `Draft`-status buttons (`Continue Analysis`, `Add Files`) **inside** the same right-side `<div className="flex flex-wrap items-center gap-2">` that already holds Download All and Add/Remove. This restores the original layout where Download All sits next to Continue Analysis.
 
-### 3) Archive button placement
-The archive/unarchive control exists in the header actions, but the flex layout can visually separate it from Delete.
+## 3. Restore previous status when unarchiving
 
-**Fix:** wrap Archive/Unarchive and Delete in a compact right-aligned action group so Archive sits directly next to Delete.
+Today `restoreCaseStatus` infers the target from `result_zip_url`/`hitl_stage`/`csv_zip_url` and defaults to `Draft` when none are set, which is why some cases come back as Draft.
 
-## Implementation plan
+- Add a new column `cases.pre_archive_status` (text, nullable) via migration.
+- In `updateCaseStatus`: when the new status is `Archived` and the current status is not already `Archived`, also write `pre_archive_status = <current status>` in the same UPDATE. Implement this by fetching the current row first (or doing it inside a single SQL update via a CTE) — keep it in the API layer.
+- In `restoreCaseStatus`: read `pre_archive_status`; if present, restore to that exact value and clear the column. Fall back to the existing inference only if `pre_archive_status` is null (covers cases archived before this change).
 
-1. **Database deletion fix**
-   - Add a Supabase migration replacing `public.delete_case_storage_files()`.
-   - In the trigger function, run cleanup in safe dependency order:
-     - enable storage delete bypass via `set_config('storage.allow_delete_query', 'true', true)`
-     - delete case/result/shared storage objects
-     - delete `result_artifacts` for the case
-     - set `jobs.result_file_id = NULL` for jobs on this case
-     - delete `result_files` for the case
-     - delete shared Fund Trail records and views
-   - Keep the existing trigger name and behavior; only fix ordering and missing dependency cleanup.
+## 4. RCA + fix for vanishing files in Add/Remove flow ("manish" case)
 
-2. **Result artifact pagination fix**
-   - Update `supabase/functions/get-result-artifacts/index.ts` to fetch artifacts in pages using `.range()` until all rows are returned.
-   - Apply optional `kinds` and `paths` filters to each paged query.
-   - Keep auth/access checks unchanged.
-   - Add logging for returned artifact count so future cases with 1000+ artifacts are diagnosable.
+### Root cause
 
-3. **Frontend matching hardening**
-   - In `CaseAnalysisResults.tsx`, make artifact lookup use strict canonical base-name equality:
-     - strip one known extension from both original file names and artifact base names
-     - strip prefixes like `raw_transactions_`, `raw_transactions_overall_`, `summary_`, and `sankey_`
-     - normalize case and non-alphanumeric separators
-   - Support `raw_transactions_overall_*` as preferred raw artifact when both overall and plain raw files exist.
-   - Keep prefix fallback only for long truncation cases, not general substring matching.
-   - Improve diagnostics to show counts of raw/summary/sankey artifacts loaded, not just the first POI entries.
+`CaseUpload.tsx` (Add Files mode) builds the "pre-existing files" list **from the result ZIP's `raw_transactions_*.xlsx` entries** via `listPreviousRawEntries(zipData)` (line 420). It then treats `case_files` DB rows whose base name is missing from that list as "removed by the user" and deletes them from DB + storage (lines 789–811).
 
-4. **Archive button placement**
-   - In `CaseDetail.tsx`, adjust the header actions so Archive/Unarchive and Delete render inside the same right-aligned `flex` group with no unrelated spacing between them.
+Failure mode: if a prior analysis didn't emit a `raw_transactions_*.xlsx` for every uploaded statement (e.g. backend skipped one, a merged sub-file wasn't echoed, or a parse failed silently), those originals are NOT in `rawEntries` → on the next Add/Remove cycle they are silently deleted from `case_files` and Storage. Over repeated cycles the entire original-PDF set is wiped, even though the user only intended to add/remove a couple of files.
 
-5. **Validation**
-   - Run targeted checks for TypeScript/build-sensitive changes via the project’s automatic harness where available.
-   - Verify the delete path no longer conflicts with `jobs_result_file_id_fkey` by checking the migration logic against the FK order.
-   - Verify the matching logic handles `.pdf -> .xlsx` same-base reruns and 1000+ artifact result sets without relying on substring matching.
+Sub-files inside a merge group are an additional risk: they live in `case_files` but never appear individually as `raw_transactions_*` entries (only the primary does), so they would always be flagged for deletion. (If they're currently surviving it's only because the deletion is keyed on `originalDbFiles` which includes sub-file names but the diff still drops them.)
+
+### Fix
+
+In `src/pages/app/CaseUpload.tsx`, decouple "what to delete" from "what to show as pre-existing":
+
+1. Keep the visual pre-existing list seeded from `listPreviousRawEntries(zipData)` (so the Add-Files UI still shows the parsed Excel previews).
+2. Track a separate `keepBaseNames` set built from the union of:
+   - base names currently kept in the UI (`files.filter(f => f.isPreExisting)`),
+   - every sub-file name in the persisted `merge_config.json` whose primary is kept,
+   - every original `case_files` base name that the user did **not** explicitly remove (i.e. don't auto-classify a DB file as "removed" just because no raw_transactions entry exists for it).
+3. Change the Step A diff (lines 789–811) to only delete DB files when their base name was explicitly removed via the UI's remove action — i.e. compare against the **original** pre-existing list captured at load time (`originalPreExistingFiles`) rather than the entire `originalDbFiles` list. Files in `originalDbFiles` that were never surfaced in the UI must be left untouched.
+4. Add a guard: if the computed `dbFilesToDelete` length is `>= originalDbFiles.length` (i.e. we'd wipe everything), abort the run and toast an error rather than silently destroying user data.
+5. Add an `analysis_submitted` event payload field `removed_files: dbFilesToDelete` for forensic trail in the timeline.
+
+### Verification
+
+- After the fix, the "manish" case is unrecoverable for already-deleted files (storage objects + rows are gone). Note this in the user-facing reply; mention checking the Storage bucket for any orphaned objects under `{user_id}/{case_id}/` that the trigger may not have cleaned up.
+- Add a console.log of `originalDbFiles` vs `dbFilesToDelete` before the delete loop so future cycles are auditable.
+
+## Technical notes
+
+- Migration: single `ALTER TABLE public.cases ADD COLUMN pre_archive_status text;` — no RLS changes needed, existing case policies cover it.
+- No edge-function changes.
+- No type-file edits (regenerated automatically after migration).
