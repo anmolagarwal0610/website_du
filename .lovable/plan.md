@@ -1,54 +1,36 @@
-## Root cause assessment
+## Goal
 
-### 1) Delete Case fails on some cases
-The failing case has a `jobs.result_file_id -> result_files.id` foreign key. The existing `delete_case_storage_files()` trigger deletes `result_files` before clearing/deleting the referencing `jobs` rows, so Postgres blocks the delete with `23503`.
+Roll back the recent unarchive-position/notification changes (which are causing the "Failed to unarchive the case" error) while keeping the timeline graph tabs feature intact.
 
-**Fix:** update the database cleanup function so case deletion first clears `jobs.result_file_id` for the case, then deletes `result_artifacts`, `result_files`, shared Fund Trail rows, storage objects, and finally lets normal `ON DELETE CASCADE` remove case child rows.
+## Changes
 
-### 2) Raw/summary/graph buttons missing after replacing PDFs with XLSX using the same base names
-The frontend currently builds each file row from `case_files`, then tries to match artifacts by canonical filename. Your logs show it is matching against `SHABNAM_STORE.xlsx`, but the ZIP/artifact listing sample is dominated by `POI_*.xlsx`; with around 1130 artifacts, the current artifact fetch can also be affected by Supabase's default 1000-row query limit. That can cause raw/summary/sankey files near the end of the artifact list to be absent from the frontend adapter even though they exist in the actual ZIP/storage.
+### 1. `src/api/cases.ts`
+- Restore `updateCaseStatus` to its original simple form: just `update({ status }).eq('id', caseId)`. Remove the `pre_archive_status` / `pre_archive_updated_at` snapshot logic.
+- Replace `restoreCaseStatus` (RPC call) with the original client-side logic that infers a target status (`Ready` if `result_zip_url` exists, else `Review` if `hitl_stage`/`csv_zip_url`, else `Draft`) and calls `updateCaseStatus`.
 
-There is also a rerun edge case: when old `.pdf` case file rows are deleted and new `.xlsx` rows with the same base names are added, artifact names may be produced from either the prior source inventory (`file_list.json`) or new upload names. Matching must tolerate same-base extension swaps without using unsafe substring matching.
+### 2. `src/components/app/CaseListView.tsx`
+- No structural change needed — it already calls `restoreCaseStatus(caseId)`, which will now use the reverted implementation. Keep as-is.
 
-**Fix:** make the result artifact Edge Function paginate all `result_artifacts` rows for a result file, not just the default first 1000. Then harden frontend file matching to index exact canonical base names with extension-insensitive matching between original files and `raw_transactions_*`, `summary_*`, and per-file sankey artifacts. This preserves the existing “no substring matching” rule.
+### 3. Database migration (new)
+- Drop the `restore_case_status(uuid)` RPC (no longer used).
+- Drop the `pre_archive_updated_at` column from `cases`. Leave `pre_archive_status` alone if other code/migrations reference it; verify and drop only if unused.
+- Restore `update_cases_updated_at()` trigger to the version that does not special-case unarchive (the snippet shown in `<db-functions>` is already the pre-fix version — no change needed there).
 
-### 3) Archive button placement
-The archive/unarchive control exists in the header actions, but the flex layout can visually separate it from Delete.
+### 4. Files untouched (timeline feature stays)
+- `src/components/app/FileSankeyModal.tsx` — tabbed Sankey/Timeline UI kept.
+- `src/pages/app/CaseAnalysisResults.tsx` — timeline extraction from `poi_flows_per_file_timelines/` kept.
+- `src/integrations/supabase/types.ts` — regenerated automatically after migration.
 
-**Fix:** wrap Archive/Unarchive and Delete in a compact right-aligned action group so Archive sits directly next to Delete.
+## Accepted regression
 
-## Implementation plan
+After revert, unarchiving a case will once again:
+- Move it to the top of recent activity (updated_at = now()).
+- Re-fire the "Ready" notification if its restored status is Ready.
 
-1. **Database deletion fix**
-   - Add a Supabase migration replacing `public.delete_case_storage_files()`.
-   - In the trigger function, run cleanup in safe dependency order:
-     - enable storage delete bypass via `set_config('storage.allow_delete_query', 'true', true)`
-     - delete case/result/shared storage objects
-     - delete `result_artifacts` for the case
-     - set `jobs.result_file_id = NULL` for jobs on this case
-     - delete `result_files` for the case
-     - delete shared Fund Trail records and views
-   - Keep the existing trigger name and behavior; only fix ordering and missing dependency cleanup.
+This is the original behavior — restoring it eliminates the unarchive error. We can revisit a safer fix later if desired.
 
-2. **Result artifact pagination fix**
-   - Update `supabase/functions/get-result-artifacts/index.ts` to fetch artifacts in pages using `.range()` until all rows are returned.
-   - Apply optional `kinds` and `paths` filters to each paged query.
-   - Keep auth/access checks unchanged.
-   - Add logging for returned artifact count so future cases with 1000+ artifacts are diagnosable.
+## Verification
 
-3. **Frontend matching hardening**
-   - In `CaseAnalysisResults.tsx`, make artifact lookup use strict canonical base-name equality:
-     - strip one known extension from both original file names and artifact base names
-     - strip prefixes like `raw_transactions_`, `raw_transactions_overall_`, `summary_`, and `sankey_`
-     - normalize case and non-alphanumeric separators
-   - Support `raw_transactions_overall_*` as preferred raw artifact when both overall and plain raw files exist.
-   - Keep prefix fallback only for long truncation cases, not general substring matching.
-   - Improve diagnostics to show counts of raw/summary/sankey artifacts loaded, not just the first POI entries.
-
-4. **Archive button placement**
-   - In `CaseDetail.tsx`, adjust the header actions so Archive/Unarchive and Delete render inside the same right-aligned `flex` group with no unrelated spacing between them.
-
-5. **Validation**
-   - Run targeted checks for TypeScript/build-sensitive changes via the project’s automatic harness where available.
-   - Verify the delete path no longer conflicts with `jobs_result_file_id_fkey` by checking the migration logic against the FK order.
-   - Verify the matching logic handles `.pdf -> .xlsx` same-base reruns and 1000+ artifact result sets without relying on substring matching.
+- Archive a case → disappears from recent activity, appears on top of All Cases. ✓
+- Unarchive a case → no error toast, case returns to its prior status (Ready/Review/Draft). ✓
+- Open a case results page → Sankey + Timeline tabs both work in the file graph modal. ✓

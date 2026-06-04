@@ -110,6 +110,8 @@ interface ParsedAnalysisData {
     rawTransactionsFile: string | null;
     summaryFile: string | null;
     sankeyHtml: string | null; // Per-file sankey HTML content
+    timelineHtml: string | null; // Per-file Cr/Dr timeline HTML content
+    timelineZipPath?: string | null; // Path inside zip for downloads
   }>;
   zipData?: JSZip | null;
   summaryDataMap: Map<string, CellData[][]>;
@@ -1091,6 +1093,35 @@ export default function CaseAnalysisResults() {
         normalizedSankeyIndex.set(canonicalKey(key), key);
       }
 
+      // Parse per-file timeline (Cr/Dr) graphs from poi_flows_per_file_timelines folder
+      const timelinePerFileMap = new Map<string, string>();
+      const timelineZipPathByKey = new Map<string, string>();
+      const timelineFolderPrefix = "poi_flows_per_file_timelines/";
+      const timelineFiles = Object.keys(zipData.files).filter(
+        (name) => name.startsWith(timelineFolderPrefix) && name.endsWith(".html"),
+      );
+      const timelineResults = await Promise.all(
+        timelineFiles.map(async (timelinePath) => {
+          const file = zipData.file(timelinePath);
+          if (!file) return null;
+          const htmlContent = await file.async("text");
+          const rawKey = timelinePath
+            .replace(timelineFolderPrefix, "")
+            .replace(/^timeline_/, "")
+            .replace(/\.html$/i, "");
+          return { key: rawKey, content: htmlContent, zipPath: timelinePath };
+        }),
+      );
+      timelineResults.filter(Boolean).forEach((r) => {
+        timelinePerFileMap.set(r!.key, r!.content);
+        timelineZipPathByKey.set(r!.key, r!.zipPath);
+      });
+      console.log("[Analysis] ✓ Loaded", timelinePerFileMap.size, "timeline files");
+      const normalizedTimelineIndex = new Map<string, string>();
+      for (const key of timelinePerFileMap.keys()) {
+        normalizedTimelineIndex.set(canonicalKey(key), key);
+      }
+
       // Process POI HTML files
       const poiHtmlFiles = Object.keys(zipData.files).filter(
         (name) => name.startsWith("name_") && name.endsWith(".html"),
@@ -1226,8 +1257,37 @@ export default function CaseAnalysisResults() {
           }
         }
 
+        // Find Timeline HTML for this file (mirror sankey lookup)
+        let timelineHtml: string | null = null;
+        let timelineZipPath: string | null = null;
+        let timelineKey: string | null = null;
+        if (timelinePerFileMap.has(originalWithUnderscores)) {
+          timelineKey = originalWithUnderscores;
+        } else if (timelinePerFileMap.has(originalBaseName)) {
+          timelineKey = originalBaseName;
+        } else {
+          let matchedTimelineKey = normalizedTimelineIndex.get(originalCanon);
+          if (!matchedTimelineKey) {
+            let best: string | null = null;
+            for (const [canon, key] of normalizedTimelineIndex.entries()) {
+              if (prefixMatch(canon, originalCanon)) {
+                const shorterLen = Math.min(canon.length, originalCanon.length);
+                if (!best || shorterLen > Math.min(canonicalKey(best).length, originalCanon.length)) {
+                  best = key;
+                }
+              }
+            }
+            matchedTimelineKey = best ?? undefined;
+          }
+          if (matchedTimelineKey) timelineKey = matchedTimelineKey;
+        }
+        if (timelineKey) {
+          timelineHtml = timelinePerFileMap.get(timelineKey) ?? null;
+          timelineZipPath = timelineZipPathByKey.get(timelineKey) ?? null;
+        }
+
         // Dev-only diagnostic: warn once when a row has no artifacts at all
-        if (!rawTransactionsFile && !summaryFile && !sankeyHtml) {
+        if (!rawTransactionsFile && !summaryFile && !sankeyHtml && !timelineHtml) {
           console.warn(
             "[Analysis] No artifacts matched for",
             originalFile.file_name,
@@ -1243,6 +1303,8 @@ export default function CaseAnalysisResults() {
           rawTransactionsFile: rawTransactionsFile || null,
           summaryFile: summaryFile || null,
           sankeyHtml: sankeyHtml,
+          timelineHtml: timelineHtml,
+          timelineZipPath: timelineZipPath,
         });
         // Summary data is lazy-loaded by SummaryTableViewer when user expands
       }
@@ -2242,16 +2304,18 @@ export default function CaseAnalysisResults() {
                             </Button>
                           </div>
                         )}
-                        {summary.sankeyHtml && (
+                        {(summary.sankeyHtml || summary.timelineHtml) && (
                           <div className="flex items-center gap-2 text-sm bg-violet-50 dark:bg-violet-950/30 px-3 py-2 rounded-lg">
                             <div className="w-2 h-2 bg-violet-500 rounded-full flex-shrink-0"></div>
                             <Button
                               size="sm"
                               variant="outline"
                               onClick={() => {
-                                // Find the index among files that have sankey graphs
-                                const filesWithSankey = analysisData.fileSummaries.filter((s) => s.sankeyHtml);
-                                const sankeyIndex = filesWithSankey.findIndex(
+                                // Find the index among files that have any graph
+                                const filesWithGraphs = analysisData.fileSummaries.filter(
+                                  (s) => s.sankeyHtml || s.timelineHtml,
+                                );
+                                const sankeyIndex = filesWithGraphs.findIndex(
                                   (s) => s.originalFile === summary.originalFile,
                                 );
                                 setCurrentFileSankeyIndex(sankeyIndex >= 0 ? sankeyIndex : 0);
@@ -2373,8 +2437,10 @@ export default function CaseAnalysisResults() {
 
       {/* Per-File Sankey Modal */}
       {(() => {
-        const filesWithSankey = analysisData.fileSummaries.filter((s) => s.sankeyHtml);
-        const currentSankey = filesWithSankey[currentFileSankeyIndex];
+        const filesWithGraphs = analysisData.fileSummaries.filter(
+          (s) => s.sankeyHtml || s.timelineHtml,
+        );
+        const currentSankey = filesWithGraphs[currentFileSankeyIndex];
 
         if (!currentSankey) return null;
 
@@ -2383,7 +2449,8 @@ export default function CaseAnalysisResults() {
             isOpen={fileSankeyModalOpen}
             onClose={() => setFileSankeyModalOpen(false)}
             fileName={currentSankey.originalFile}
-            htmlContent={currentSankey.sankeyHtml!}
+            htmlContent={currentSankey.sankeyHtml || ""}
+            timelineHtml={currentSankey.timelineHtml}
             onDownload={() => {
               if (currentSankey.sankeyHtml) {
                 const blob = new Blob([currentSankey.sankeyHtml], { type: "text/html" });
@@ -2392,14 +2459,25 @@ export default function CaseAnalysisResults() {
                 toast({ title: `Downloading sankey graph` });
               }
             }}
+            onDownloadTimeline={() => {
+              if (currentSankey.timelineHtml) {
+                const blob = new Blob([currentSankey.timelineHtml], { type: "text/html" });
+                const url = URL.createObjectURL(blob);
+                handleDownload(
+                  url,
+                  `timeline_${currentSankey.originalFile.replace(/\.[^/.]+$/, "")}.html`,
+                );
+                toast({ title: `Downloading Cr/Dr timeline graph` });
+              }
+            }}
             onPrevious={currentFileSankeyIndex > 0 ? () => setCurrentFileSankeyIndex((prev) => prev - 1) : undefined}
             onNext={
-              currentFileSankeyIndex < filesWithSankey.length - 1
+              currentFileSankeyIndex < filesWithGraphs.length - 1
                 ? () => setCurrentFileSankeyIndex((prev) => prev + 1)
                 : undefined
             }
             currentIndex={currentFileSankeyIndex}
-            totalCount={filesWithSankey.length}
+            totalCount={filesWithGraphs.length}
           />
         );
       })()}

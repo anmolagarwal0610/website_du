@@ -163,7 +163,6 @@ export default function CaseListView({ cases }: CaseListViewProps) {
                                 title: t('cases.caseUnarchived'),
                                 description: t('cases.caseUnarchivedDesc'),
                               });
-                              window.location.reload();
                             } catch (error) {
                               toast({
                                 title: t('errors.error'),
@@ -185,7 +184,6 @@ export default function CaseListView({ cases }: CaseListViewProps) {
                                 title: t('cases.caseArchived'),
                                 description: t('cases.caseArchivedDesc'),
                               });
-                              window.location.reload();
                             } catch (error) {
                               toast({
                                 title: t('errors.error'),

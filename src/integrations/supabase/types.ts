@@ -162,6 +162,7 @@ export type Database = {
           merge_config: Json | null
           name: string
           org_id: string | null
+          pre_archive_status: string | null
           previous_result_zip_url: string | null
           result_zip_url: string | null
           stale_alert_sent: boolean | null
@@ -183,6 +184,7 @@ export type Database = {
           merge_config?: Json | null
           name: string
           org_id?: string | null
+          pre_archive_status?: string | null
           previous_result_zip_url?: string | null
           result_zip_url?: string | null
           stale_alert_sent?: boolean | null
@@ -204,6 +206,7 @@ export type Database = {
           merge_config?: Json | null
           name?: string
           org_id?: string | null
+          pre_archive_status?: string | null
           previous_result_zip_url?: string | null
           result_zip_url?: string | null
           stale_alert_sent?: boolean | null
