@@ -110,6 +110,8 @@ interface ParsedAnalysisData {
     rawTransactionsFile: string | null;
     summaryFile: string | null;
     sankeyHtml: string | null; // Per-file sankey HTML content
+    timelineHtml: string | null; // Per-file Cr/Dr timeline HTML content
+    timelineZipPath?: string | null; // Path inside zip for downloads
   }>;
   zipData?: JSZip | null;
   summaryDataMap: Map<string, CellData[][]>;
