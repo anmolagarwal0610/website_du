@@ -163,6 +163,7 @@ export type Database = {
           name: string
           org_id: string | null
           pre_archive_status: string | null
+          pre_archive_updated_at: string | null
           previous_result_zip_url: string | null
           result_zip_url: string | null
           stale_alert_sent: boolean | null
@@ -185,6 +186,7 @@ export type Database = {
           name: string
           org_id?: string | null
           pre_archive_status?: string | null
+          pre_archive_updated_at?: string | null
           previous_result_zip_url?: string | null
           result_zip_url?: string | null
           stale_alert_sent?: boolean | null
@@ -207,6 +209,7 @@ export type Database = {
           name?: string
           org_id?: string | null
           pre_archive_status?: string | null
+          pre_archive_updated_at?: string | null
           previous_result_zip_url?: string | null
           result_zip_url?: string | null
           stale_alert_sent?: boolean | null
@@ -825,6 +828,38 @@ export type Database = {
             Returns: string
           }
       reset_usage_period: { Args: never; Returns: undefined }
+      restore_case_status: {
+        Args: { p_case_id: string }
+        Returns: {
+          analysis_mode: string | null
+          analysis_status: string | null
+          color_hex: string
+          created_at: string
+          creator_id: string
+          csv_zip_url: string | null
+          description: string | null
+          hitl_stage: string | null
+          id: string
+          input_zip_url: string | null
+          merge_config: Json | null
+          name: string
+          org_id: string | null
+          pre_archive_status: string | null
+          pre_archive_updated_at: string | null
+          previous_result_zip_url: string | null
+          result_zip_url: string | null
+          stale_alert_sent: boolean | null
+          status: Database["public"]["Enums"]["case_status"]
+          tags: string[] | null
+          updated_at: string
+        }
+        SetofOptions: {
+          from: "*"
+          to: "cases"
+          isOneToOne: true
+          isSetofReturn: false
+        }
+      }
       track_page_usage: {
         Args: { p_pages_processed: number; p_user_id: string }
         Returns: undefined
