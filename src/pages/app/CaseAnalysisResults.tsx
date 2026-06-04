@@ -2435,8 +2435,10 @@ export default function CaseAnalysisResults() {
 
       {/* Per-File Sankey Modal */}
       {(() => {
-        const filesWithSankey = analysisData.fileSummaries.filter((s) => s.sankeyHtml);
-        const currentSankey = filesWithSankey[currentFileSankeyIndex];
+        const filesWithGraphs = analysisData.fileSummaries.filter(
+          (s) => s.sankeyHtml || s.timelineHtml,
+        );
+        const currentSankey = filesWithGraphs[currentFileSankeyIndex];
 
         if (!currentSankey) return null;
 
@@ -2445,7 +2447,8 @@ export default function CaseAnalysisResults() {
             isOpen={fileSankeyModalOpen}
             onClose={() => setFileSankeyModalOpen(false)}
             fileName={currentSankey.originalFile}
-            htmlContent={currentSankey.sankeyHtml!}
+            htmlContent={currentSankey.sankeyHtml || ""}
+            timelineHtml={currentSankey.timelineHtml}
             onDownload={() => {
               if (currentSankey.sankeyHtml) {
                 const blob = new Blob([currentSankey.sankeyHtml], { type: "text/html" });
@@ -2454,14 +2457,25 @@ export default function CaseAnalysisResults() {
                 toast({ title: `Downloading sankey graph` });
               }
             }}
+            onDownloadTimeline={() => {
+              if (currentSankey.timelineHtml) {
+                const blob = new Blob([currentSankey.timelineHtml], { type: "text/html" });
+                const url = URL.createObjectURL(blob);
+                handleDownload(
+                  url,
+                  `timeline_${currentSankey.originalFile.replace(/\.[^/.]+$/, "")}.html`,
+                );
+                toast({ title: `Downloading Cr/Dr timeline graph` });
+              }
+            }}
             onPrevious={currentFileSankeyIndex > 0 ? () => setCurrentFileSankeyIndex((prev) => prev - 1) : undefined}
             onNext={
-              currentFileSankeyIndex < filesWithSankey.length - 1
+              currentFileSankeyIndex < filesWithGraphs.length - 1
                 ? () => setCurrentFileSankeyIndex((prev) => prev + 1)
                 : undefined
             }
             currentIndex={currentFileSankeyIndex}
-            totalCount={filesWithSankey.length}
+            totalCount={filesWithGraphs.length}
           />
         );
       })()}
