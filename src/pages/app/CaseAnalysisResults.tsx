@@ -1093,6 +1093,35 @@ export default function CaseAnalysisResults() {
         normalizedSankeyIndex.set(canonicalKey(key), key);
       }
 
+      // Parse per-file timeline (Cr/Dr) graphs from poi_flows_per_file_timelines folder
+      const timelinePerFileMap = new Map<string, string>();
+      const timelineZipPathByKey = new Map<string, string>();
+      const timelineFolderPrefix = "poi_flows_per_file_timelines/";
+      const timelineFiles = Object.keys(zipData.files).filter(
+        (name) => name.startsWith(timelineFolderPrefix) && name.endsWith(".html"),
+      );
+      const timelineResults = await Promise.all(
+        timelineFiles.map(async (timelinePath) => {
+          const file = zipData.file(timelinePath);
+          if (!file) return null;
+          const htmlContent = await file.async("text");
+          const rawKey = timelinePath
+            .replace(timelineFolderPrefix, "")
+            .replace(/^timeline_/, "")
+            .replace(/\.html$/i, "");
+          return { key: rawKey, content: htmlContent, zipPath: timelinePath };
+        }),
+      );
+      timelineResults.filter(Boolean).forEach((r) => {
+        timelinePerFileMap.set(r!.key, r!.content);
+        timelineZipPathByKey.set(r!.key, r!.zipPath);
+      });
+      console.log("[Analysis] ✓ Loaded", timelinePerFileMap.size, "timeline files");
+      const normalizedTimelineIndex = new Map<string, string>();
+      for (const key of timelinePerFileMap.keys()) {
+        normalizedTimelineIndex.set(canonicalKey(key), key);
+      }
+
       // Process POI HTML files
       const poiHtmlFiles = Object.keys(zipData.files).filter(
         (name) => name.startsWith("name_") && name.endsWith(".html"),
