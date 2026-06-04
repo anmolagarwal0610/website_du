@@ -2304,16 +2304,18 @@ export default function CaseAnalysisResults() {
                             </Button>
                           </div>
                         )}
-                        {summary.sankeyHtml && (
+                        {(summary.sankeyHtml || summary.timelineHtml) && (
                           <div className="flex items-center gap-2 text-sm bg-violet-50 dark:bg-violet-950/30 px-3 py-2 rounded-lg">
                             <div className="w-2 h-2 bg-violet-500 rounded-full flex-shrink-0"></div>
                             <Button
                               size="sm"
                               variant="outline"
                               onClick={() => {
-                                // Find the index among files that have sankey graphs
-                                const filesWithSankey = analysisData.fileSummaries.filter((s) => s.sankeyHtml);
-                                const sankeyIndex = filesWithSankey.findIndex(
+                                // Find the index among files that have any graph
+                                const filesWithGraphs = analysisData.fileSummaries.filter(
+                                  (s) => s.sankeyHtml || s.timelineHtml,
+                                );
+                                const sankeyIndex = filesWithGraphs.findIndex(
                                   (s) => s.originalFile === summary.originalFile,
                                 );
                                 setCurrentFileSankeyIndex(sankeyIndex >= 0 ? sankeyIndex : 0);
