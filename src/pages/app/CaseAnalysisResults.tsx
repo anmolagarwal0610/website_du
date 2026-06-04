@@ -1257,8 +1257,37 @@ export default function CaseAnalysisResults() {
           }
         }
 
+        // Find Timeline HTML for this file (mirror sankey lookup)
+        let timelineHtml: string | null = null;
+        let timelineZipPath: string | null = null;
+        let timelineKey: string | null = null;
+        if (timelinePerFileMap.has(originalWithUnderscores)) {
+          timelineKey = originalWithUnderscores;
+        } else if (timelinePerFileMap.has(originalBaseName)) {
+          timelineKey = originalBaseName;
+        } else {
+          let matchedTimelineKey = normalizedTimelineIndex.get(originalCanon);
+          if (!matchedTimelineKey) {
+            let best: string | null = null;
+            for (const [canon, key] of normalizedTimelineIndex.entries()) {
+              if (prefixMatch(canon, originalCanon)) {
+                const shorterLen = Math.min(canon.length, originalCanon.length);
+                if (!best || shorterLen > Math.min(canonicalKey(best).length, originalCanon.length)) {
+                  best = key;
+                }
+              }
+            }
+            matchedTimelineKey = best ?? undefined;
+          }
+          if (matchedTimelineKey) timelineKey = matchedTimelineKey;
+        }
+        if (timelineKey) {
+          timelineHtml = timelinePerFileMap.get(timelineKey) ?? null;
+          timelineZipPath = timelineZipPathByKey.get(timelineKey) ?? null;
+        }
+
         // Dev-only diagnostic: warn once when a row has no artifacts at all
-        if (!rawTransactionsFile && !summaryFile && !sankeyHtml) {
+        if (!rawTransactionsFile && !summaryFile && !sankeyHtml && !timelineHtml) {
           console.warn(
             "[Analysis] No artifacts matched for",
             originalFile.file_name,
@@ -1274,6 +1303,8 @@ export default function CaseAnalysisResults() {
           rawTransactionsFile: rawTransactionsFile || null,
           summaryFile: summaryFile || null,
           sankeyHtml: sankeyHtml,
+          timelineHtml: timelineHtml,
+          timelineZipPath: timelineZipPath,
         });
         // Summary data is lazy-loaded by SummaryTableViewer when user expands
       }
