@@ -116,21 +116,17 @@ export const createCase = async (payload: {
 };
 
 export const updateCaseStatus = async (caseId: string, status: CaseStatus) => {
-  // When archiving, remember the prior status so unarchive can restore it exactly.
+  // When archiving, remember the prior status so unarchive can restore it.
   const updatePayload: Record<string, any> = { status };
   if (status === "Archived") {
     const { data: current } = await supabase
       .from("cases")
-      .select("status, updated_at")
+      .select("status")
       .eq("id", caseId)
       .maybeSingle();
     const currentStatus = (current as any)?.status as CaseStatus | undefined;
-    const currentUpdatedAt = (current as any)?.updated_at as string | undefined;
     if (currentStatus && currentStatus !== "Archived") {
       updatePayload.pre_archive_status = currentStatus;
-      if (currentUpdatedAt) {
-        updatePayload.pre_archive_updated_at = currentUpdatedAt;
-      }
     }
   }
   const { data, error } = await supabase
@@ -144,15 +140,35 @@ export const updateCaseStatus = async (caseId: string, status: CaseStatus) => {
 };
 
 // Restore an archived case back to a sensible non-archived status.
-// Uses the `restore_case_status` RPC so the original updated_at is restored
-// (preserves list ordering and prevents stray "Ready" notifications).
 export const restoreCaseStatus = async (caseId: string) => {
-  const { data, error } = await (supabase as any).rpc("restore_case_status", {
-    p_case_id: caseId,
-  });
+  const { data: current, error: fetchError } = await supabase
+    .from("cases")
+    .select("result_zip_url, hitl_stage, csv_zip_url, pre_archive_status")
+    .eq("id", caseId)
+    .maybeSingle();
+  if (fetchError) throw fetchError;
+
+  const c = current as any;
+  const validPrior = ["Draft", "Processing", "Ready", "Failed", "Timeout", "Review"];
+  let target: CaseStatus;
+  if (c?.pre_archive_status && validPrior.includes(c.pre_archive_status)) {
+    target = c.pre_archive_status as CaseStatus;
+  } else if (c?.result_zip_url) {
+    target = "Ready";
+  } else if (c?.hitl_stage || c?.csv_zip_url) {
+    target = "Review";
+  } else {
+    target = "Draft";
+  }
+
+  const { data, error } = await supabase
+    .from("cases")
+    .update({ status: target as any, pre_archive_status: null } as any)
+    .eq("id", caseId)
+    .select()
+    .maybeSingle();
   if (error) throw error;
-  // RPC returns the row (single record); .rpc returns it as object.
-  return (Array.isArray(data) ? data[0] : data) as CaseRecord | null;
+  return data as CaseRecord | null;
 };
 
 export const updateCaseWithResults = async (caseId: string, resultZipUrl: string) => {
