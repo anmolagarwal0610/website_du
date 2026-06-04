@@ -1,57 +1,58 @@
-## 1. Real-time archive/unarchive in "View All Cases"
+# Plan
 
-`CaseListView.tsx` currently calls `window.location.reload()` after toggling status, which is what triggers the slow full-page refresh. `Cases.tsx` already subscribes to Realtime UPDATE events on `cases` and patches local state in-place — so the reload is redundant.
+## 1. Unarchive: no notification, keep original position
 
-- Remove the `window.location.reload()` in both Archive and Unarchive `DropdownMenuItem` handlers in `src/components/app/CaseListView.tsx`.
-- The Realtime channel in `Cases.tsx` will update the row automatically (status badge changes immediately). Keep the toast.
+**Root cause.** When `restoreCaseStatus` updates the row, the `updated_at` trigger bumps the timestamp. That does two things:
+- The case jumps to the top of every `order by updated_at desc` list (Recent Activity, Cases).
+- `NotificationBell` polls cases, compares `updated_at` against the per-user `lastSeen` timestamp, and fires a "Ready" notification whenever a Ready case has a newer `updated_at`. The bumped timestamp re-triggers that.
 
-## 2. CaseDetail header + Files-card button layout
+**Fix.** Snapshot `updated_at` when archiving, restore it on unarchive so the row looks untouched.
 
-In `src/pages/app/CaseDetail.tsx`:
+Steps:
+- DB migration: add `cases.pre_archive_updated_at timestamptz`.
+- `updateCaseStatus(caseId, 'Archived')` in `src/api/cases.ts`: when capturing `pre_archive_status`, also capture current `updated_at` into `pre_archive_updated_at`.
+- `restoreCaseStatus` in `src/api/cases.ts`: read `pre_archive_updated_at`; in the restore `UPDATE`, set `updated_at = <snapshot>` and clear both snapshot columns. Because the `updated_at` trigger overrides explicit values, swap this single call for a Postgres RPC `restore_case_status(case_id uuid)` (security definer) that performs the update with the trigger temporarily bypassed (`SET LOCAL session_replication_role = 'replica'` inside the function) and returns the updated row. Falls back to inferred status if no snapshot exists (legacy archived cases).
+- No frontend changes needed in `NotificationBell` / `Cases` / `RecentActivity` — preserving `updated_at` is sufficient for both ordering and notification suppression.
 
-- The header section already wraps Archive + Delete in a single `flex items-center gap-1` group — that part is correct. (Visual issue is only on the Files card.)
-- The Files card `CardTitle` has `justify-between` with **three** sibling children, which pushes the middle group (Download All + Add/Remove) into the center. Restructure so there are only two siblings:
-  - Left: `FileText` + label.
-  - Right: a single flex group containing — in order — Download All, Add or Remove Files, Continue Analysis, Add Files. Move the two `Draft`-status buttons (`Continue Analysis`, `Add Files`) **inside** the same right-side `<div className="flex flex-wrap items-center gap-2">` that already holds Download All and Add/Remove. This restores the original layout where Download All sits next to Continue Analysis.
+Edge cases:
+- Legacy already-archived cases (no snapshot): keep current behaviour (bump to now) — acceptable and unavoidable without a snapshot.
+- Realtime UPDATE still fires on unarchive (status changes), so the list refreshes, but the row stays in place because order key is unchanged.
 
-## 3. Restore previous status when unarchiving
+## 2. Tabbed per-file graph modal (Sankey + Cr/Dr Timeline)
 
-Today `restoreCaseStatus` infers the target from `result_zip_url`/`hitl_stage`/`csv_zip_url` and defaults to `Draft` when none are set, which is why some cases come back as Draft.
+**Source data.** Result zip now also contains `poi_flows_per_file_timelines/timeline_<filename>.html`, mirroring the existing `poi_flows_per_file_sankeys/sankey_<filename>.html` convention.
 
-- Add a new column `cases.pre_archive_status` (text, nullable) via migration.
-- In `updateCaseStatus`: when the new status is `Archived` and the current status is not already `Archived`, also write `pre_archive_status = <current status>` in the same UPDATE. Implement this by fetching the current row first (or doing it inside a single SQL update via a CTE) — keep it in the API layer.
-- In `restoreCaseStatus`: read `pre_archive_status`; if present, restore to that exact value and clear the column. Fall back to the existing inference only if `pre_archive_status` is null (covers cases archived before this change).
+**Extraction (`src/pages/app/CaseAnalysisResults.tsx`).**
+- Add `timelineHtml: string | null` to the per-file summary type (alongside `sankeyHtml`).
+- Mirror the existing sankey loader: scan `poi_flows_per_file_timelines/`, parallel-extract HTML, build a `timelinePerFileMap` with the same normalization (`originalWithUnderscores` → `originalBaseName` → prefix fallback) so naming differences between sankey and timeline files don't break matching.
+- Attach `timelineHtml` to each `fileSummaries[i]`. Keep the existing condition (row is shown if any of raw/summary/sankey/timeline exists — extend to include timeline).
 
-## 4. RCA + fix for vanishing files in Add/Remove flow ("manish" case)
+**Modal (`src/components/app/FileSankeyModal.tsx`).**
+- Rename to `FileGraphModal` (or keep filename, just change internals — choosing to keep the filename to avoid touching imports; only export name and content change).
+- Remove the top "Sankey Graph - {fileName} · X of Y" title row. Replace header with: dialog title hidden (sr-only for a11y), a `Tabs` component with two triggers — "Sankey Graph" (default) and "Cr/Dr Timeline Graph" — and the existing action cluster (Download, Close) on the right. Counter "X of Y" moves next to the tabs (small muted text), Prev/Next footer unchanged.
+- Two `TabsContent` panes, each rendering an `HTMLViewer`:
+  - Sankey pane heading: `Sankey - {fileName}` (kept).
+  - Timeline pane heading: `Cr/Dr Timeline - {fileName}`.
+- Props: add `timelineHtml: string | null`, `onDownloadTimeline: () => void`. Active tab drives which Download handler runs. If a tab's HTML is missing, render an empty-state inside that pane and disable its Download.
+- Keyboard nav (← →) continues to switch files, not tabs.
+- Active tab persists across file navigation within the modal session.
 
-### Root cause
+**Trigger sites in `CaseAnalysisResults.tsx`.**
+- The per-row "Graph" button currently filters `filesWithSankey`. Change to `filesWithGraphs = files.filter(s => s.sankeyHtml || s.timelineHtml)` so timeline-only files are reachable.
+- Pass `timelineHtml` and a `downloadIndividualFile("poi_flows_per_file_timelines/timeline_<...>.html")` callback (resolve actual zip path via the same map used for sankey) into the modal.
+- Default active tab = "sankey" if `sankeyHtml` exists, else "timeline".
 
-`CaseUpload.tsx` (Add Files mode) builds the "pre-existing files" list **from the result ZIP's `raw_transactions_*.xlsx` entries** via `listPreviousRawEntries(zipData)` (line 420). It then treats `case_files` DB rows whose base name is missing from that list as "removed by the user" and deletes them from DB + storage (lines 789–811).
+**Non-goals / preserved behaviour.** No changes to main graphs, fund-trail, summaries, fundtrail-data persistence, downloads zip, or any other flow. Existing Sankey download path unchanged. `HTMLViewer` (refresh / fullscreen / iframe controls) is reused as-is for both tabs.
 
-Failure mode: if a prior analysis didn't emit a `raw_transactions_*.xlsx` for every uploaded statement (e.g. backend skipped one, a merged sub-file wasn't echoed, or a parse failed silently), those originals are NOT in `rawEntries` → on the next Add/Remove cycle they are silently deleted from `case_files` and Storage. Over repeated cycles the entire original-PDF set is wiped, even though the user only intended to add/remove a couple of files.
+## Files touched
 
-Sub-files inside a merge group are an additional risk: they live in `case_files` but never appear individually as `raw_transactions_*` entries (only the primary does), so they would always be flagged for deletion. (If they're currently surviving it's only because the deletion is keyed on `originalDbFiles` which includes sub-file names but the diff still drops them.)
+- `supabase/migrations/<new>.sql` — add column + `restore_case_status` RPC.
+- `src/api/cases.ts` — archive snapshot; restore via RPC.
+- `src/integrations/supabase/types.ts` — auto-regenerated post-migration.
+- `src/pages/app/CaseAnalysisResults.tsx` — timeline extraction, modal wiring.
+- `src/components/app/FileSankeyModal.tsx` — tabbed layout, timeline prop.
 
-### Fix
+## Clarifying questions
 
-In `src/pages/app/CaseUpload.tsx`, decouple "what to delete" from "what to show as pre-existing":
-
-1. Keep the visual pre-existing list seeded from `listPreviousRawEntries(zipData)` (so the Add-Files UI still shows the parsed Excel previews).
-2. Track a separate `keepBaseNames` set built from the union of:
-   - base names currently kept in the UI (`files.filter(f => f.isPreExisting)`),
-   - every sub-file name in the persisted `merge_config.json` whose primary is kept,
-   - every original `case_files` base name that the user did **not** explicitly remove (i.e. don't auto-classify a DB file as "removed" just because no raw_transactions entry exists for it).
-3. Change the Step A diff (lines 789–811) to only delete DB files when their base name was explicitly removed via the UI's remove action — i.e. compare against the **original** pre-existing list captured at load time (`originalPreExistingFiles`) rather than the entire `originalDbFiles` list. Files in `originalDbFiles` that were never surfaced in the UI must be left untouched.
-4. Add a guard: if the computed `dbFilesToDelete` length is `>= originalDbFiles.length` (i.e. we'd wipe everything), abort the run and toast an error rather than silently destroying user data.
-5. Add an `analysis_submitted` event payload field `removed_files: dbFilesToDelete` for forensic trail in the timeline.
-
-### Verification
-
-- After the fix, the "manish" case is unrecoverable for already-deleted files (storage objects + rows are gone). Note this in the user-facing reply; mention checking the Storage bucket for any orphaned objects under `{user_id}/{case_id}/` that the trigger may not have cleaned up.
-- Add a console.log of `originalDbFiles` vs `dbFilesToDelete` before the delete loop so future cycles are auditable.
-
-## Technical notes
-
-- Migration: single `ALTER TABLE public.cases ADD COLUMN pre_archive_status text;` — no RLS changes needed, existing case policies cover it.
-- No edge-function changes.
-- No type-file edits (regenerated automatically after migration).
+1. Download button while on the Timeline tab — download just the timeline HTML, or both timeline+sankey? (Plan assumes: downloads whichever tab is active.)
+2. If a file has a sankey but no timeline (or vice versa), should the missing tab be hidden entirely or shown disabled with an empty state? (Plan assumes: shown disabled with empty state, so the user understands it's expected to exist.)
