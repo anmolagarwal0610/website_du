@@ -1,36 +1,56 @@
-## Goal
+## 1. Hide `file_list.xlsx` from "Add or Remove Files"
 
-Roll back the recent unarchive-position/notification changes (which are causing the "Failed to unarchive the case" error) while keeping the timeline graph tabs feature intact.
+**Where it shows up**
+`src/utils/rawFiles.ts → listPreviousRawEntries` scans the result ZIP for `raw_transactions_overall_*.xlsx` / `raw_transactions_*.xlsx`. The backend has produced a `raw_transactions_*_file_list.xlsx` (or similar) whose base name strips to `file_list.xlsx`, so it gets surfaced as a "pre-existing" user file with the "Already Processed" badge in `CaseUpload.tsx`.
 
-## Changes
+**Fix**
+In `listPreviousRawEntries`, skip any entry whose base name equals an internal/system filename. Concretely, skip when `parsed.base.toLowerCase() === "file_list.xlsx"`. Keep the list extensible (small constant `SYSTEM_FILES = new Set(["file_list.xlsx"])`) so we can add others later without touching call sites.
 
-### 1. `src/api/cases.ts`
-- Restore `updateCaseStatus` to its original simple form: just `update({ status }).eq('id', caseId)`. Remove the `pre_archive_status` / `pre_archive_updated_at` snapshot logic.
-- Replace `restoreCaseStatus` (RPC call) with the original client-side logic that infers a target status (`Ready` if `result_zip_url` exists, else `Review` if `hitl_stage`/`csv_zip_url`, else `Draft`) and calls `updateCaseStatus`.
+This is a one-line behavioral filter — no UI changes, no DB changes. Affects:
+- `CaseUpload.tsx` Add/Remove Files screen (no longer shows it)
+- `CaseDetail.tsx` merged-file fallback (already only reads via `listPreviousRawEntries`)
 
-### 2. `src/components/app/CaseListView.tsx`
-- No structural change needed — it already calls `restoreCaseStatus(caseId)`, which will now use the reverted implementation. Keep as-is.
+## 2. RCA: "View Results (Coming Soon)" for the original owner after an admin re-run
 
-### 3. Database migration (new)
-- Drop the `restore_case_status(uuid)` RPC (no longer used).
-- Drop the `pre_archive_updated_at` column from `cases`. Leave `pre_archive_status` alone if other code/migrations reference it; verify and drop only if unused.
-- Restore `update_cases_updated_at()` trigger to the version that does not special-case unarchive (the snippet shown in `<db-functions>` is already the pre-fix version — no change needed there).
+**What's happening**
+- Original case was created by `sp-south.br_demo@up.gov.in`.
+- Admin (`anmol@gmail.com`) re-ran it. The new result is saved via `handle_result_upload`, which inserts a row into `public.result_files` with `user_id = <admin user id>` (the user who triggered the upload), and `cases.result_zip_url` is set to `NULL` (new secure flow).
+- `useResultFileStatus` (client hook) does a direct `select` from `public.result_files` filtered by `case_id` + `is_current` + `file_type='result_zip'`.
+- The RLS policy on `public.result_files` only matches the row's `user_id = auth.uid()` (no case‑owner branch — unlike `result_artifacts`, which already has `EXISTS(... cases.creator_id = auth.uid())`).
+- Result: the original owner gets zero rows back ⇒ `hasResults = false` ⇒ the button renders "View Results (Coming Soon)" and stays disabled. Not a bug in `result_zip_url` logic; it's an RLS visibility gap on `result_files`.
 
-### 4. Files untouched (timeline feature stays)
-- `src/components/app/FileSankeyModal.tsx` — tabbed Sankey/Timeline UI kept.
-- `src/pages/app/CaseAnalysisResults.tsx` — timeline extraction from `poi_flows_per_file_timelines/` kept.
-- `src/integrations/supabase/types.ts` — regenerated automatically after migration.
+The download path (`get-result-file` edge function) already authorizes by case ownership + admin, so once visibility is fixed, the original owner can also open the results.
 
-## Accepted regression
+**Fix — single migration**
+Add the same two SELECT policies that `result_artifacts` has, on `public.result_files`:
 
-After revert, unarchiving a case will once again:
-- Move it to the top of recent activity (updated_at = now()).
-- Re-fire the "Ready" notification if its restored status is Ready.
+```sql
+-- Allow the case owner to see result_files rows for their case
+CREATE POLICY "Case owners can view their result files"
+  ON public.result_files
+  FOR SELECT
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.cases c
+      WHERE c.id = result_files.case_id
+        AND c.creator_id = auth.uid()
+    )
+  );
 
-This is the original behavior — restoring it eliminates the unarchive error. We can revisit a safer fix later if desired.
+-- Admins can see all result files
+CREATE POLICY "Admins can view all result files"
+  ON public.result_files
+  FOR SELECT
+  USING (public.has_role(auth.uid(), 'admin'));
+```
 
-## Verification
+Existing policies are left in place (writes remain service‑role only; the row‑owner select policy, if any, is unaffected). PostgREST returns the union of matching policies, so admins and the case owner now both see the row, while unrelated users still cannot.
 
-- Archive a case → disappears from recent activity, appears on top of All Cases. ✓
-- Unarchive a case → no error toast, case returns to its prior status (Ready/Review/Draft). ✓
-- Open a case results page → Sankey + Timeline tabs both work in the file graph modal. ✓
+No frontend changes are needed for issue 2 — once the hook's query returns the row, `hasResults` becomes `true`, the "Coming Soon" copy disappears, and the existing `get-result-file` edge function serves the signed URL.
+
+## Files touched
+
+- `src/utils/rawFiles.ts` — filter out `file_list.xlsx`.
+- New migration in `supabase/migrations/` — add the two SELECT policies on `public.result_files`.
+
+No changes to `useResultFileStatus`, `CaseDetail.tsx`, `CaseUpload.tsx`, edge functions, or the timeline/archive code.

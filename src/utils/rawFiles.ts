@@ -16,6 +16,10 @@ export type PreviousRawEntry = {
 const OVERALL_PREFIX = "raw_transactions_overall_";
 const PLAIN_PREFIX = "raw_transactions_";
 
+// Internal/system files that should never be surfaced to the user as
+// "pre-existing" uploads (they are produced by the backend, not the user).
+const SYSTEM_FILES = new Set<string>(["file_list.xlsx"]);
+
 function stripPrefix(name: string): { base: string; isOverall: boolean } | null {
   if (!name.endsWith(".xlsx")) return null;
   if (name.startsWith(OVERALL_PREFIX)) {
@@ -33,6 +37,7 @@ export function listPreviousRawEntries(zip: JSZip): PreviousRawEntry[] {
   for (const zipFileName of Object.keys(zip.files)) {
     const parsed = stripPrefix(zipFileName);
     if (!parsed) continue;
+    if (SYSTEM_FILES.has(parsed.base.toLowerCase())) continue;
     const existing = byBase.get(parsed.base);
     if (!existing || (parsed.isOverall && !existing.isOverall)) {
       byBase.set(parsed.base, {
