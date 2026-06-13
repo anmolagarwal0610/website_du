@@ -1,56 +1,72 @@
-## 1. Hide `file_list.xlsx` from "Add or Remove Files"
+# Refactor: Storage Paths Instead of Signed URLs for Job Creation
 
-**Where it shows up**
-`src/utils/rawFiles.ts → listPreviousRawEntries` scans the result ZIP for `raw_transactions_overall_*.xlsx` / `raw_transactions_*.xlsx`. The backend has produced a `raw_transactions_*_file_list.xlsx` (or similar) whose base name strips to `file_list.xlsx`, so it gets surfaced as a "pre-existing" user file with the "Already Processed" badge in `CaseUpload.tsx`.
+## Goal
+Stop generating expiring signed URLs when handing a ZIP off to the FastAPI backend. Send the raw Supabase storage path (`userId/sessionId/file.zip`) under a new `storagePath` key. The backend now downloads via the service-role key.
 
-**Fix**
-In `listPreviousRawEntries`, skip any entry whose base name equals an internal/system filename. Concretely, skip when `parsed.base.toLowerCase() === "file_list.xlsx"`. Keep the list extensible (small constant `SYSTEM_FILES = new Set(["file_list.xlsx"])`) so we can add others later without touching call sites.
+## Scope (what gets touched)
 
-This is a one-line behavioral filter — no UI changes, no DB changes. Affects:
-- `CaseUpload.tsx` Add/Remove Files screen (no longer shows it)
-- `CaseDetail.tsx` merged-file fallback (already only reads via `listPreviousRawEntries`)
+### Frontend — primary upload + job creation flow
+1. **`src/lib/uploadInput.ts`**
+   - Stop calling `createSignedUrl` for the input ZIP.
+   - Change return shape from `{ zipPath, signedUrl }` → `{ storagePath }`.
+   - Keep saving `input_zip_url = zipPath` on `cases` (already a path — unchanged).
 
-## 2. RCA: "View Results (Coming Soon)" for the original owner after an admin re-run
+2. **`src/lib/startJob.ts`**
+   - Rename parameter `signedUrl` → `storagePath`.
+   - Persist `jobs.input_url = storagePath` (column kept as-is to avoid a migration; it now stores a path).
+   - POST body to `${backendUrl}/jobs/pickup` becomes:
+     ```json
+     { "job_id", "task", "storagePath", "sessionId", "userId" }
+     ```
+     (drop `zipUrl`).
 
-**What's happening**
-- Original case was created by `sp-south.br_demo@up.gov.in`.
-- Admin (`anmol@gmail.com`) re-ran it. The new result is saved via `handle_result_upload`, which inserts a row into `public.result_files` with `user_id = <admin user id>` (the user who triggered the upload), and `cases.result_zip_url` is set to `NULL` (new secure flow).
-- `useResultFileStatus` (client hook) does a direct `select` from `public.result_files` filtered by `case_id` + `is_current` + `file_type='result_zip'`.
-- The RLS policy on `public.result_files` only matches the row's `user_id = auth.uid()` (no case‑owner branch — unlike `result_artifacts`, which already has `EXISTS(... cases.creator_id = auth.uid())`).
-- Result: the original owner gets zero rows back ⇒ `hasResults = false` ⇒ the button renders "View Results (Coming Soon)" and stays disabled. Not a bug in `result_zip_url` logic; it's an RLS visibility gap on `result_files`.
+3. **`src/hooks/useStartJob.ts`**
+   - Consume the new `{ storagePath }` return and pass it to `startJob`.
 
-The download path (`get-result-file` edge function) already authorizes by case ownership + admin, so once visibility is fixed, the original owner can also open the results.
+### Frontend — admin retry path
+4. **`src/pages/app/AdminCases.tsx`** (`handleRetry`)
+   - Remove the `createSignedUrl` call. Resolve `pathToSign` exactly as today (handles legacy http(s) `input_zip_url` values), then pass that **path** directly to `startJob(task, pathToSign, ...)`.
+   - Legacy rows whose `input_zip_url` is still a full signed URL: extract the storage path with the existing regex; if extraction fails, surface a clear error ("Re-upload required — legacy signed URL").
 
-**Fix — single migration**
-Add the same two SELECT policies that `result_artifacts` has, on `public.result_files`:
+### Edge Functions that call the backend
+5. **`supabase/functions/initial-parse-files/index.ts`**
+   - Drop the `createSignedUrl(pdfZipPath, 3600)` block.
+   - POST body to backend `/initial-parse/` (and the support-ticket payload on failure) sends `storagePath: pdfZipPath` instead of `zipUrl`.
 
-```sql
--- Allow the case owner to see result_files rows for their case
-CREATE POLICY "Case owners can view their result files"
-  ON public.result_files
-  FOR SELECT
-  USING (
-    EXISTS (
-      SELECT 1 FROM public.cases c
-      WHERE c.id = result_files.case_id
-        AND c.creator_id = auth.uid()
-    )
-  );
+6. **`supabase/functions/final-analysis-files/index.ts`**
+   - Drop the `createSignedUrl(finalZipPath, 3600)` block.
+   - POST body to backend `/final-analysis/` (and the support-ticket payload on failure) sends `storagePath: finalZipPath` instead of `zipUrl`.
 
--- Admins can see all result files
-CREATE POLICY "Admins can view all result files"
-  ON public.result_files
-  FOR SELECT
-  USING (public.has_role(auth.uid(), 'admin'));
+### Edge Function that receives the backend webhook
+7. **`supabase/functions/job-webhook/index.ts`**
+   - The CSV-extract helper currently does `fetch(zipUrl)` on `payload.input_url`. After the change, `input_url` is a storage path, not a URL.
+   - Update it to download via `supabase.storage.from('case-files').download(storagePath)` using the service role key (already available in this function).
+   - Keep a backward-compat branch: if the value starts with `http://`/`https://`, fall back to `fetch` so in-flight jobs created before the deploy still succeed.
+
+### What we intentionally do NOT touch
+- `get-result-file`, `get-result-artifacts`, `CaseAnalysisResults`, `CaseDetail`, `RaiseTicket`, `CaseReview` — these generate signed URLs for **browser** downloads/previews of result/CSV/attachment files. The backend isn't involved. Leave them alone.
+- DB schema: `jobs.input_url` and `cases.input_zip_url` columns stay; their semantics are already path-shaped in `cases`, and we simply stop putting URLs in `jobs.input_url`.
+- `send-support-ticket` still accepts `zipUrl` for the admin email body — we'll pass the storage path through under the same key (it's just a string the email renders).
+
+## Backend payload contract (after change)
+```json
+POST {BACKEND_API_URL}/jobs/pickup
+{
+  "job_id": "uuid",
+  "task": "initial-parse" | "final-analysis" | "parse-statements",
+  "sessionId": "case-uuid",
+  "storagePath": "user_789/case_123/case_<id>_<ts>.zip",
+  "userId": "user_789"
+}
 ```
+Same `storagePath` key on `/initial-parse/` and `/final-analysis/` endpoints invoked from the two edge functions.
 
-Existing policies are left in place (writes remain service‑role only; the row‑owner select policy, if any, is unaffected). PostgREST returns the union of matching policies, so admins and the case owner now both see the row, while unrelated users still cannot.
+## Rollout / compatibility notes
+- Single deploy: frontend + 3 edge functions ship together.
+- `job-webhook` retains URL fallback for ~1 job cycle so any job that was started right before the deploy still completes.
+- No DB migration required.
 
-No frontend changes are needed for issue 2 — once the hook's query returns the row, `hasResults` becomes `true`, the "Coming Soon" copy disappears, and the existing `get-result-file` edge function serves the signed URL.
-
-## Files touched
-
-- `src/utils/rawFiles.ts` — filter out `file_list.xlsx`.
-- New migration in `supabase/migrations/` — add the two SELECT policies on `public.result_files`.
-
-No changes to `useResultFileStatus`, `CaseDetail.tsx`, `CaseUpload.tsx`, edge functions, or the timeline/archive code.
+## Verification
+- Start a fresh analysis end-to-end (initial-parse → review → final-analysis) and confirm backend logs show successful downloads via service role.
+- Admin "Retry" on an old case: confirm path extraction works and backend picks the job up.
+- Backend webhook arrives → `job-webhook` extracts CSVs successfully from storage path.
