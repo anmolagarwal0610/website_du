@@ -73,17 +73,7 @@ serve(async (req) => {
       throw new Error(`Failed to upload PDF ZIP: ${uploadError.message}`);
     }
 
-    // Generate signed URL for PDF ZIP
-    const { data: signedUrlData, error: signedUrlError } = await supabase.storage
-      .from('case-files')
-      .createSignedUrl(pdfZipPath, 3600);
-
-    if (signedUrlError || !signedUrlData) {
-      throw new Error('Failed to generate signed URL for PDF ZIP');
-    }
-
-    const pdfZipUrl = signedUrlData.signedUrl;
-    console.log('PDF ZIP uploaded, calling backend initial-parse');
+    console.log('PDF ZIP uploaded, calling backend initial-parse with storagePath:', pdfZipPath);
 
     // Update case status to Processing with initial parse stage
     await supabase
@@ -102,7 +92,7 @@ serve(async (req) => {
       },
       body: JSON.stringify({
         sessionId: caseId,
-        zipUrl: pdfZipUrl,
+        storagePath: pdfZipPath,
         userId: user.id
       })
     });
@@ -143,7 +133,7 @@ serve(async (req) => {
             organizationName: profile?.organization_name,
             caseId: caseId,
             caseName: caseData.name,
-            zipUrl: pdfZipUrl,
+            zipUrl: pdfZipPath,
             errorDetails: errorText,
             stage: 'initial_parse'
           }

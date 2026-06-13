@@ -324,17 +324,7 @@ export default function AdminCases() {
         }
       }
 
-      // 3. Generate fresh signed URL (8 hours)
-      const { data: signedData, error: signError } = await supabase.storage
-        .from('case-files')
-        .createSignedUrl(pathToSign, 8 * 60 * 60);
-
-      if (signError || !signedData) {
-        toast({ title: "File not found", description: `Could not access input files: ${signError?.message || 'Unknown error'}`, variant: "destructive" });
-        return;
-      }
-
-      // 4. Determine task from analysis_mode + hitl_stage
+      // 3. Determine task from analysis_mode + hitl_stage
       let task: JobTask = 'initial-parse';
       if (caseItem.hitl_stage === 'final_analysis') {
         task = 'final-analysis';
@@ -342,8 +332,8 @@ export default function AdminCases() {
         task = 'parse-statements';
       }
 
-      // 5. Start the job
-      const { job_id } = await startJob(task, signedData.signedUrl, caseItem.id, caseItem.creator_id);
+      // 4. Start the job (backend downloads via service-role key from storage path)
+      const { job_id } = await startJob(task, pathToSign, caseItem.id, caseItem.creator_id);
 
       toast({ title: "Retry started", description: `Job ${job_id.slice(0, 8)}... created for "${caseItem.name}"` });
 
