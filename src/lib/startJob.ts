@@ -11,7 +11,7 @@ import { getBackendApiUrl } from './runtime-config';
  */
 export async function startJob(
   task: JobTask,
-  signedUrl: string,
+  storagePath: string,
   sessionId: string,
   userId: string
 ): Promise<JobResp> {
@@ -42,7 +42,7 @@ export async function startJob(
       task,
       user_id: userId,
       session_id: sessionId,
-      input_url: signedUrl,
+      input_url: storagePath,
       status: 'PENDING',
       idempotency_key: idempotencyKey,
     });
@@ -74,7 +74,7 @@ export async function startJob(
   
   // 3. Attempt to notify backend (fire-and-forget)
   // This runs in background - we don't await it
-  notifyBackend(job_id, task, signedUrl, sessionId, userId, idempotencyKey);
+  notifyBackend(job_id, task, storagePath, sessionId, userId, idempotencyKey);
   
   return { job_id, status: 'PENDING' };
 }
@@ -87,7 +87,7 @@ export async function startJob(
 async function notifyBackend(
   jobId: string,
   task: JobTask,
-  zipUrl: string,
+  storagePath: string,
   sessionId: string,
   userId: string,
   idempotencyKey: string
@@ -105,7 +105,7 @@ async function notifyBackend(
       body: JSON.stringify({
         job_id: jobId,
         task,
-        zipUrl,
+        storagePath,
         sessionId,
         userId
       })

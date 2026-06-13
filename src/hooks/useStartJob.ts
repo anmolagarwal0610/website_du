@@ -18,11 +18,11 @@ export async function startJobFlow(
   configFiles?: File[],
   preExisting?: boolean[]
 ) {
-  // 1. Upload files, create ZIP, and get signed ZIP URL (with passwords if any)
-  const { signedUrl: zipUrl } = await uploadInput(files, userId, sessionId, skipFileInsertion, passwords, configFiles, preExisting);
-  
-  // 2. Start job via FastAPI with ZIP URL
-  const { job_id, status } = await startJob(task, zipUrl, sessionId, userId);
+  // 1. Upload files, create ZIP, and get storage path (with passwords if any)
+  const { storagePath } = await uploadInput(files, userId, sessionId, skipFileInsertion, passwords, configFiles, preExisting);
+
+  // 2. Start job via FastAPI with storage path (backend downloads via service key)
+  const { job_id, status } = await startJob(task, storagePath, sessionId, userId);
   
   // 3. Set initial job state
   setJob({ 

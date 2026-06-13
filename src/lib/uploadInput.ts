@@ -22,7 +22,7 @@ export async function uploadInput(
   passwords?: PasswordEntry[],
   configFiles?: File[],
   preExisting?: boolean[]
-): Promise<{ zipPath: string; signedUrl: string }> {
+): Promise<{ zipPath: string; storagePath: string }> {
   const bucket = 'case-files';
   
   console.log(`📦 Starting upload for ${files.length} files`);
@@ -173,16 +173,7 @@ export async function uploadInput(
       if (zipError) throw new Error(`Failed to upload ZIP: ${zipError.message}`);
       console.log(`✓ ZIP uploaded to ${zipPath}`);
 
-      // STEP 6: Create signed URL for ZIP (8 hours expiry)
-      console.log('🔗 Generating signed URL...');
-      const { data: signedData, error: signedError } = await supabase.storage
-        .from(bucket)
-        .createSignedUrl(zipPath, 60 * 60 * 8);
-
-      if (signedError || !signedData) throw new Error("Failed to generate signed URL for ZIP");
-      console.log(`✓ Signed URL generated`);
-
-      // STEP 7: Save input_zip_url (storage path) to cases table for admin access
+      // STEP 6: Save input_zip_url (storage path) to cases table for admin access
       console.log('💾 Saving ZIP path to database...');
       const { error: updateError } = await supabase
         .from('cases')
@@ -197,7 +188,7 @@ export async function uploadInput(
       }
 
       console.log('✅ Upload flow completed successfully');
-      return { zipPath, signedUrl: signedData.signedUrl };
+      return { zipPath, storagePath: zipPath };
       
     } catch (error) {
       console.error('❌ ZIP creation or upload failed:', error);

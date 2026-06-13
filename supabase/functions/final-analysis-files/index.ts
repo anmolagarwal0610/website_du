@@ -100,17 +100,7 @@ serve(async (req) => {
       throw new Error(`Failed to upload final CSV ZIP: ${uploadError.message}`);
     }
 
-    // Generate signed URL for final CSV ZIP
-    const { data: signedUrlData, error: signedUrlError } = await supabase.storage
-      .from('case-files')
-      .createSignedUrl(finalZipPath, 3600);
-
-    if (signedUrlError || !signedUrlData) {
-      throw new Error('Failed to generate signed URL for final CSV ZIP');
-    }
-
-    const finalCsvZipUrl = signedUrlData.signedUrl;
-    console.log('Final CSV ZIP uploaded, calling backend final-analysis');
+    console.log('Final CSV ZIP uploaded, calling backend final-analysis with storagePath:', finalZipPath);
 
     // Update case status to Processing with final analysis stage
     await supabase
@@ -129,7 +119,7 @@ serve(async (req) => {
       },
       body: JSON.stringify({
         sessionId: caseId,
-        zipUrl: finalCsvZipUrl,
+        storagePath: finalZipPath,
         userId: user.id
       })
     });
@@ -170,7 +160,7 @@ serve(async (req) => {
             organizationName: profile?.organization_name,
             caseId: caseId,
             caseName: caseData.name,
-            zipUrl: finalCsvZipUrl,
+            zipUrl: finalZipPath,
             errorDetails: errorText,
             stage: 'final_analysis'
           }
