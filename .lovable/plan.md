@@ -1,36 +1,72 @@
+# Refactor: Storage Paths Instead of Signed URLs for Job Creation
+
 ## Goal
+Stop generating expiring signed URLs when handing a ZIP off to the FastAPI backend. Send the raw Supabase storage path (`userId/sessionId/file.zip`) under a new `storagePath` key. The backend now downloads via the service-role key.
 
-Roll back the recent unarchive-position/notification changes (which are causing the "Failed to unarchive the case" error) while keeping the timeline graph tabs feature intact.
+## Scope (what gets touched)
 
-## Changes
+### Frontend — primary upload + job creation flow
+1. **`src/lib/uploadInput.ts`**
+   - Stop calling `createSignedUrl` for the input ZIP.
+   - Change return shape from `{ zipPath, signedUrl }` → `{ storagePath }`.
+   - Keep saving `input_zip_url = zipPath` on `cases` (already a path — unchanged).
 
-### 1. `src/api/cases.ts`
-- Restore `updateCaseStatus` to its original simple form: just `update({ status }).eq('id', caseId)`. Remove the `pre_archive_status` / `pre_archive_updated_at` snapshot logic.
-- Replace `restoreCaseStatus` (RPC call) with the original client-side logic that infers a target status (`Ready` if `result_zip_url` exists, else `Review` if `hitl_stage`/`csv_zip_url`, else `Draft`) and calls `updateCaseStatus`.
+2. **`src/lib/startJob.ts`**
+   - Rename parameter `signedUrl` → `storagePath`.
+   - Persist `jobs.input_url = storagePath` (column kept as-is to avoid a migration; it now stores a path).
+   - POST body to `${backendUrl}/jobs/pickup` becomes:
+     ```json
+     { "job_id", "task", "storagePath", "sessionId", "userId" }
+     ```
+     (drop `zipUrl`).
 
-### 2. `src/components/app/CaseListView.tsx`
-- No structural change needed — it already calls `restoreCaseStatus(caseId)`, which will now use the reverted implementation. Keep as-is.
+3. **`src/hooks/useStartJob.ts`**
+   - Consume the new `{ storagePath }` return and pass it to `startJob`.
 
-### 3. Database migration (new)
-- Drop the `restore_case_status(uuid)` RPC (no longer used).
-- Drop the `pre_archive_updated_at` column from `cases`. Leave `pre_archive_status` alone if other code/migrations reference it; verify and drop only if unused.
-- Restore `update_cases_updated_at()` trigger to the version that does not special-case unarchive (the snippet shown in `<db-functions>` is already the pre-fix version — no change needed there).
+### Frontend — admin retry path
+4. **`src/pages/app/AdminCases.tsx`** (`handleRetry`)
+   - Remove the `createSignedUrl` call. Resolve `pathToSign` exactly as today (handles legacy http(s) `input_zip_url` values), then pass that **path** directly to `startJob(task, pathToSign, ...)`.
+   - Legacy rows whose `input_zip_url` is still a full signed URL: extract the storage path with the existing regex; if extraction fails, surface a clear error ("Re-upload required — legacy signed URL").
 
-### 4. Files untouched (timeline feature stays)
-- `src/components/app/FileSankeyModal.tsx` — tabbed Sankey/Timeline UI kept.
-- `src/pages/app/CaseAnalysisResults.tsx` — timeline extraction from `poi_flows_per_file_timelines/` kept.
-- `src/integrations/supabase/types.ts` — regenerated automatically after migration.
+### Edge Functions that call the backend
+5. **`supabase/functions/initial-parse-files/index.ts`**
+   - Drop the `createSignedUrl(pdfZipPath, 3600)` block.
+   - POST body to backend `/initial-parse/` (and the support-ticket payload on failure) sends `storagePath: pdfZipPath` instead of `zipUrl`.
 
-## Accepted regression
+6. **`supabase/functions/final-analysis-files/index.ts`**
+   - Drop the `createSignedUrl(finalZipPath, 3600)` block.
+   - POST body to backend `/final-analysis/` (and the support-ticket payload on failure) sends `storagePath: finalZipPath` instead of `zipUrl`.
 
-After revert, unarchiving a case will once again:
-- Move it to the top of recent activity (updated_at = now()).
-- Re-fire the "Ready" notification if its restored status is Ready.
+### Edge Function that receives the backend webhook
+7. **`supabase/functions/job-webhook/index.ts`**
+   - The CSV-extract helper currently does `fetch(zipUrl)` on `payload.input_url`. After the change, `input_url` is a storage path, not a URL.
+   - Update it to download via `supabase.storage.from('case-files').download(storagePath)` using the service role key (already available in this function).
+   - Keep a backward-compat branch: if the value starts with `http://`/`https://`, fall back to `fetch` so in-flight jobs created before the deploy still succeed.
 
-This is the original behavior — restoring it eliminates the unarchive error. We can revisit a safer fix later if desired.
+### What we intentionally do NOT touch
+- `get-result-file`, `get-result-artifacts`, `CaseAnalysisResults`, `CaseDetail`, `RaiseTicket`, `CaseReview` — these generate signed URLs for **browser** downloads/previews of result/CSV/attachment files. The backend isn't involved. Leave them alone.
+- DB schema: `jobs.input_url` and `cases.input_zip_url` columns stay; their semantics are already path-shaped in `cases`, and we simply stop putting URLs in `jobs.input_url`.
+- `send-support-ticket` still accepts `zipUrl` for the admin email body — we'll pass the storage path through under the same key (it's just a string the email renders).
+
+## Backend payload contract (after change)
+```json
+POST {BACKEND_API_URL}/jobs/pickup
+{
+  "job_id": "uuid",
+  "task": "initial-parse" | "final-analysis" | "parse-statements",
+  "sessionId": "case-uuid",
+  "storagePath": "user_789/case_123/case_<id>_<ts>.zip",
+  "userId": "user_789"
+}
+```
+Same `storagePath` key on `/initial-parse/` and `/final-analysis/` endpoints invoked from the two edge functions.
+
+## Rollout / compatibility notes
+- Single deploy: frontend + 3 edge functions ship together.
+- `job-webhook` retains URL fallback for ~1 job cycle so any job that was started right before the deploy still completes.
+- No DB migration required.
 
 ## Verification
-
-- Archive a case → disappears from recent activity, appears on top of All Cases. ✓
-- Unarchive a case → no error toast, case returns to its prior status (Ready/Review/Draft). ✓
-- Open a case results page → Sankey + Timeline tabs both work in the file graph modal. ✓
+- Start a fresh analysis end-to-end (initial-parse → review → final-analysis) and confirm backend logs show successful downloads via service role.
+- Admin "Retry" on an old case: confirm path extraction works and backend picks the job up.
+- Backend webhook arrives → `job-webhook` extracts CSVs successfully from storage path.

@@ -54,21 +54,33 @@ function sanitizeFileName(fileName: string): string {
 
 async function extractAndUploadCsvs(
   supabase: any,
-  zipUrl: string,
+  zipUrlOrPath: string,
   caseId: string,
   userId: string
 ) {
-  console.log(`[CSV Extract] Downloading ZIP from: ${zipUrl}`);
-  
+  console.log(`[CSV Extract] Loading ZIP from: ${zipUrlOrPath}`);
+
   try {
-    // Download ZIP file from backend
-    const response = await fetch(zipUrl);
-    if (!response.ok) {
-      throw new Error(`Failed to download ZIP: ${response.status} ${response.statusText}`);
+    let arrayBuffer: ArrayBuffer;
+
+    if (zipUrlOrPath.startsWith('http://') || zipUrlOrPath.startsWith('https://')) {
+      // Legacy / backend-returned signed URL — fetch over HTTP
+      const response = await fetch(zipUrlOrPath);
+      if (!response.ok) {
+        throw new Error(`Failed to download ZIP: ${response.status} ${response.statusText}`);
+      }
+      arrayBuffer = await (await response.blob()).arrayBuffer();
+    } else {
+      // Storage path — download via service role
+      const { data, error } = await supabase.storage
+        .from('case-files')
+        .download(zipUrlOrPath);
+      if (error || !data) {
+        throw new Error(`Failed to download ZIP from storage path ${zipUrlOrPath}: ${error?.message || 'unknown'}`);
+      }
+      arrayBuffer = await data.arrayBuffer();
     }
-    
-    const zipBlob = await response.blob();
-    const arrayBuffer = await zipBlob.arrayBuffer();
+
     const zip = await JSZip.loadAsync(arrayBuffer);
     
     // Find all CSV files
