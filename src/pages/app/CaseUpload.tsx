@@ -818,13 +818,18 @@ export default function CaseUpload() {
             { dbFilesToDelete }
           );
 
-          // Safety guard: refuse to wipe everything in a single run.
+          // Safety guard: only abort if the case would end up with ZERO files.
+          // Removing every pre-existing file is allowed as long as the user is
+          // adding new replacements in the same submission.
+          const willHaveFilesAfterRun =
+            newFiles.length > 0 || files.some((f) => f.isPreExisting);
           if (
             dbFilesToDelete.length > 0 &&
-            dbFilesToDelete.length >= originalDbFiles.length
+            dbFilesToDelete.length >= originalDbFiles.length &&
+            !willHaveFilesAfterRun
           ) {
             throw new Error(
-              "Aborting: this would delete every file on the case. Please re-load the page and try again.",
+              "Aborting: this would delete every file on the case. Please add at least one file.",
             );
           }
 
