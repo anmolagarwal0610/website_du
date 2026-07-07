@@ -26,6 +26,10 @@ export interface TransactionRow {
   date: string;
   transaction_type: string;
   source_file?: string;
+  vpa?: string;
+  phone_no?: string;
+  primary_ref_id?: string;
+  remittance_type?: string;
 }
 
 interface BeneficiaryTransactionsDialogProps {
@@ -261,6 +265,7 @@ export default function BeneficiaryTransactionsDialog({
     if (dataToExport.length === 0) return;
     
     const headers = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'Transaction Type', 'Source File'];
+    const csvHeaders = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Remittance Type', 'Source File'];
     const rows = dataToExport.map(tx => [
       tx.description || '',
       tx.debit || '',
@@ -268,12 +273,16 @@ export default function BeneficiaryTransactionsDialog({
       tx.balance || '',
       tx.beneficiary || '',
       tx.date || '',
+      tx.vpa || '',
+      tx.phone_no || '',
+      tx.primary_ref_id || '',
       tx.transaction_type || '',
+      tx.remittance_type || '',
       tx.source_file || ''
     ]);
     
     const csvContent = [
-      headers.join(','),
+      csvHeaders.join(','),
       ...rows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(','))
     ].join('\n');
     
@@ -302,6 +311,8 @@ export default function BeneficiaryTransactionsDialog({
       case 'CHEQUE':
       case 'CHQ':
         return "bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-900/20 dark:text-cyan-400 dark:border-cyan-800";
+      case 'FOREX':
+        return "bg-pink-50 text-pink-700 border-pink-200 dark:bg-pink-900/20 dark:text-pink-400 dark:border-pink-800";
       default:
         return "bg-muted text-muted-foreground border-border";
     }
@@ -515,20 +526,24 @@ export default function BeneficiaryTransactionsDialog({
               )}
             </div>
           ) : (
-            <ScrollArea className="h-[300px] sm:h-[400px] rounded-md border">
+              <ScrollArea className="h-[300px] sm:h-[400px] rounded-md border">
               <div className="overflow-x-auto">
-                <table className="w-full text-sm table-auto min-w-[1100px]">
+                <table className="w-full text-sm table-auto min-w-[1400px]">
                   <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-sm">
                   <tr className="border-b">
-                    <th className="px-3 py-3 text-left font-semibold w-[22%]">Description</th>
-                    <th className="px-3 py-3 text-right font-semibold w-[8%]">Debit</th>
-                    <th className="px-3 py-3 text-right font-semibold w-[8%]">Credit</th>
-                    <th className="px-3 py-3 text-right font-semibold w-[9%]">Balance</th>
-                    <th className="px-3 py-3 text-left font-semibold w-[11%]">Beneficiary</th>
-                    <th className="px-3 py-3 text-left font-semibold w-[9%]">Date</th>
-                    <th className="px-3 py-3 text-left font-semibold w-[11%]">Transaction Type</th>
-                    <th className="px-3 py-3 text-left font-semibold w-[12%]">Source File</th>
-                    <th className="px-3 py-3 text-center font-semibold w-[10%]">Select Transaction</th>
+                    <th className="px-3 py-3 text-left font-semibold">Description</th>
+                    <th className="px-3 py-3 text-right font-semibold">Debit</th>
+                    <th className="px-3 py-3 text-right font-semibold">Credit</th>
+                    <th className="px-3 py-3 text-right font-semibold">Balance</th>
+                    <th className="px-3 py-3 text-left font-semibold">Beneficiary</th>
+                    <th className="px-3 py-3 text-left font-semibold">Date</th>
+                    <th className="px-3 py-3 text-left font-semibold">VPA ID</th>
+                    <th className="px-3 py-3 text-left font-semibold">Phone No</th>
+                    <th className="px-3 py-3 text-left font-semibold">Reference ID</th>
+                    <th className="px-3 py-3 text-left font-semibold">Transaction Type</th>
+                    <th className="px-3 py-3 text-left font-semibold">Remittance Type</th>
+                    <th className="px-3 py-3 text-left font-semibold">Source File</th>
+                    <th className="px-3 py-3 text-center font-semibold">Select</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -575,6 +590,15 @@ export default function BeneficiaryTransactionsDialog({
                       <td className="px-3 py-2.5 text-xs text-muted-foreground">
                         {formatDate(tx.date)}
                       </td>
+                      <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.vpa || '-'}>
+                        {tx.vpa || "-"}
+                      </td>
+                      <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.phone_no || '-'}>
+                        {tx.phone_no || "-"}
+                      </td>
+                      <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[140px]" title={tx.primary_ref_id || '-'}>
+                        {tx.primary_ref_id || "-"}
+                      </td>
                       <td className="px-3 py-2.5 text-xs">
                         {tx.transaction_type ? (
                           <Badge 
@@ -589,6 +613,9 @@ export default function BeneficiaryTransactionsDialog({
                         ) : (
                           <span className="text-muted-foreground">-</span>
                         )}
+                      </td>
+                      <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.remittance_type || '-'}>
+                        {tx.remittance_type || "-"}
                       </td>
                       <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[150px]" title={tx.source_file || '-'}>
                         {tx.source_file || "-"}

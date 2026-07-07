@@ -90,6 +90,11 @@ export async function loadPoiTransactions(
       date: String(txRow[colMap["date"]]?.value || ""),
       beneficiary: String(txRow[colMap["beneficiary"]]?.value || ""),
       source_file: String(txRow[colMap["source_file"]]?.value || ""),
+      transaction_type: String(txRow[colMap["transaction_type"]]?.value || ""),
+      vpa: String(txRow[colMap["vpa"]]?.value || ""),
+      phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
+      primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
+      remittance_type: String(txRow[colMap["remittance_type"]]?.value || ""),
     });
   }
 
@@ -191,6 +196,10 @@ export async function loadRawTransactionsForOwner(
         date: String(txRow[colMap["date"]]?.value || ""),
         transaction_type: String(txRow[colMap["transaction_type"]]?.value || ""),
         source_file: String(txRow[colMap["source_file"]]?.value || ""),
+        vpa: String(txRow[colMap["vpa"]]?.value || ""),
+        phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
+        primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
+        remittance_type: String(txRow[colMap["remittance_type"]]?.value || ""),
       });
     }
   }
