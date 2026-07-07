@@ -577,7 +577,7 @@ export default function POITransactionsDialog({
             variant="outline" 
             onClick={downloadAsCSV} 
             className="gap-2 w-full sm:w-auto"
-            disabled={transactions.length === 0}
+            disabled={filteredTransactions.length === 0}
             size="sm"
           >
             <Download className="h-4 w-4" />
