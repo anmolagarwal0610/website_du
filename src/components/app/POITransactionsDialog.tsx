@@ -3,10 +3,15 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Button } from "@/components/ui/button";
 import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Calendar } from "@/components/ui/calendar";
+import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
-import { AlertTriangle, X, Download, Users, GitBranch } from "lucide-react";
+import { AlertTriangle, X, Download, Users, GitBranch, Filter, CalendarIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { toast } from "@/hooks/use-toast";
+import { format, parse, isValid, isWithinInterval, startOfDay, endOfDay } from "date-fns";
+import type { DateRange } from "react-day-picker";
 import TraceTransactionModal from "./TraceTransactionModal";
 import type { SelectedTransaction, BatchTraceResponse, DebitTraceResponse, CreditTraceResponse } from "@/types/traceTransaction";
 import { checkBatchCache, checkOnDemandCacheZip, getFromMemoryCache, requestOnDemandTrace } from "@/lib/traceTransaction";
@@ -21,6 +26,11 @@ export interface POITransactionRow {
   date: string;
   beneficiary: string;
   source_file: string;
+  transaction_type?: string;
+  vpa?: string;
+  phone_no?: string;
+  primary_ref_id?: string;
+  remittance_type?: string;
 }
 
 interface POITransactionsDialogProps {
@@ -47,6 +57,10 @@ export default function POITransactionsDialog({
   caseId,
 }: POITransactionsDialogProps) {
   
+  // Filter state
+  const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
+  const [dateRange, setDateRange] = useState<DateRange | undefined>(undefined);
+
   // Trace transaction state
   const [selectedTxIndices, setSelectedTxIndices] = useState<Set<number>>(new Set());
   const [showTraceModal, setShowTraceModal] = useState(false);
@@ -55,10 +69,74 @@ export default function POITransactionsDialog({
   const [traceError, setTraceError] = useState<string | null>(null);
   const [currentTraceIdx, setCurrentTraceIdx] = useState(0);
 
+  const parseTransactionDate = (dateStr: string): Date | null => {
+    if (!dateStr) return null;
+    const str = dateStr.trim();
+    const formats = ['dd/MM/yyyy', 'dd-MM-yyyy', 'yyyy-MM-dd', 'dd/MM/yy', 'dd-MM-yy'];
+    for (const fmt of formats) {
+      try {
+        const parsed = parse(str, fmt, new Date());
+        if (isValid(parsed)) return parsed;
+      } catch { continue; }
+    }
+    const nativeDate = new Date(str);
+    return isValid(nativeDate) ? nativeDate : null;
+  };
+
+  const uniqueTypes = useMemo(() => {
+    const types = new Set<string>();
+    transactions.forEach(tx => {
+      if (tx.transaction_type && tx.transaction_type.trim()) {
+        types.add(tx.transaction_type.trim().toUpperCase());
+      }
+    });
+    return Array.from(types).sort();
+  }, [transactions]);
+
+  const filteredTransactions = useMemo(() => {
+    return transactions.filter(tx => {
+      if (selectedTypes.length > 0) {
+        const txType = (tx.transaction_type || '').trim().toUpperCase();
+        if (!selectedTypes.includes(txType)) return false;
+      }
+      if (dateRange?.from || dateRange?.to) {
+        const txDate = parseTransactionDate(tx.date);
+        if (!txDate) return true;
+        if (dateRange.from && dateRange.to) {
+          if (!isWithinInterval(txDate, { start: startOfDay(dateRange.from), end: endOfDay(dateRange.to) })) return false;
+        } else if (dateRange.from && txDate < startOfDay(dateRange.from)) {
+          return false;
+        } else if (dateRange.to && txDate > endOfDay(dateRange.to)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [transactions, selectedTypes, dateRange]);
+
+  const hasActiveFilters = selectedTypes.length > 0 || dateRange?.from || dateRange?.to;
+  const clearFilters = () => { setSelectedTypes([]); setDateRange(undefined); };
+
+  const getTransactionTypeBadgeClass = (type: string): string => {
+    const upperType = type?.toUpperCase() || '';
+    switch (upperType) {
+      case 'UPI': return "bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-900/20 dark:text-purple-400 dark:border-purple-800";
+      case 'NEFT': return "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-900/20 dark:text-blue-400 dark:border-blue-800";
+      case 'RTGS': return "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-800";
+      case 'IMPS': return "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-900/20 dark:text-orange-400 dark:border-orange-800";
+      case 'CASH': return "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/20 dark:text-amber-400 dark:border-amber-800";
+      case 'CHEQUE':
+      case 'CHQ': return "bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-900/20 dark:text-cyan-400 dark:border-cyan-800";
+      case 'FOREX': return "bg-pink-50 text-pink-700 border-pink-200 dark:bg-pink-900/20 dark:text-pink-400 dark:border-pink-800";
+      default: return "bg-muted text-muted-foreground border-border";
+    }
+  };
+
   const selectedTransactions: SelectedTransaction[] = useMemo(() => {
-    return Array.from(selectedTxIndices).map((idx) => {
-      const tx = transactions[idx];
+    return Array.from(selectedTxIndices).map((filteredIdx) => {
+      const tx = filteredTransactions[filteredIdx];
       if (!tx) return null;
+      const originalIdx = transactions.indexOf(tx);
       const debitNum = typeof tx.debit === 'string' ? parseFloat(tx.debit.replace(/[₹$€£,\s]/g, '')) : (tx.debit as number);
       const creditNum = typeof tx.credit === 'string' ? parseFloat(tx.credit.replace(/[₹$€£,\s]/g, '')) : (tx.credit as number);
       return {
@@ -69,10 +147,10 @@ export default function POITransactionsDialog({
         description: tx.description,
         debit: tx.debit,
         credit: tx.credit,
-        row_index: idx,
+        row_index: originalIdx >= 0 ? originalIdx : filteredIdx,
       };
     }).filter(Boolean) as SelectedTransaction[];
-  }, [selectedTxIndices, transactions, beneficiaryName]);
+  }, [selectedTxIndices, filteredTransactions, transactions, beneficiaryName]);
 
   const selectedTransaction = selectedTransactions[currentTraceIdx] || null;
 
@@ -187,16 +265,22 @@ export default function POITransactionsDialog({
   };
 
   const downloadAsCSV = () => {
-    if (transactions.length === 0) return;
-    
-    const headers = ['Description', 'Suspicious Reason', 'Debit', 'Credit', 'Balance', 'Date', 'Beneficiary', 'Source File'];
-    const rows = transactions.map(tx => [
+    const dataToExport = filteredTransactions.length > 0 ? filteredTransactions : transactions;
+    if (dataToExport.length === 0) return;
+
+    const headers = ['Description', 'Suspicious Reason', 'Debit', 'Credit', 'Balance', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Remittance Type', 'Beneficiary', 'Source File'];
+    const rows = dataToExport.map(tx => [
       tx.description || '',
       tx.suspicious_reason || '',
       tx.debit || '',
       tx.credit || '',
       tx.balance || '',
       tx.date || '',
+      tx.vpa || '',
+      tx.phone_no || '',
+      tx.primary_ref_id || '',
+      tx.transaction_type || '',
+      tx.remittance_type || '',
       tx.beneficiary || '',
       tx.source_file || ''
     ]);
