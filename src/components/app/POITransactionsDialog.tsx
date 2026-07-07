@@ -342,10 +342,100 @@ export default function POITransactionsDialog({
                 </Button>
               )}
               <Badge variant="secondary" className="text-xs font-medium px-2 sm:px-3 py-1 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 shrink-0">
-                {transactions.length} {transactions.length === 1 ? "tx" : "txs"}
+                {hasActiveFilters
+                  ? `${filteredTransactions.length} of ${transactions.length}`
+                  : transactions.length} {transactions.length === 1 ? "tx" : "txs"}
               </Badge>
             </div>
           </div>
+
+          {/* Filters Row */}
+          {transactions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 mt-3">
+              {uniqueTypes.length > 0 && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className={cn("h-8 gap-1.5", selectedTypes.length > 0 && "border-primary/50 bg-primary/5")}
+                    >
+                      <Filter className="h-3.5 w-3.5" />
+                      <span className="text-xs">
+                        Type {selectedTypes.length > 0 && `(${selectedTypes.length})`}
+                      </span>
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent className="w-52 p-3 bg-popover z-50" align="start">
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-xs font-medium">Transaction Type</Label>
+                        {selectedTypes.length > 0 && (
+                          <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setSelectedTypes([])}>Clear</Button>
+                        )}
+                      </div>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {uniqueTypes.map(type => (
+                          <div key={type} className="flex items-center space-x-2">
+                            <Checkbox
+                              id={`poi-type-${type}`}
+                              checked={selectedTypes.includes(type)}
+                              onCheckedChange={(checked) => {
+                                setSelectedTypes(prev => checked ? [...prev, type] : prev.filter(t => t !== type));
+                              }}
+                            />
+                            <Label htmlFor={`poi-type-${type}`} className="text-xs cursor-pointer flex items-center gap-2">
+                              <Badge variant="outline" className={cn("text-[10px] px-1.5 py-0", getTransactionTypeBadgeClass(type))}>
+                                {type}
+                              </Badge>
+                            </Label>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </PopoverContent>
+                </Popover>
+              )}
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className={cn("h-8 gap-1.5", (dateRange?.from || dateRange?.to) && "border-primary/50 bg-primary/5")}
+                  >
+                    <CalendarIcon className="h-3.5 w-3.5" />
+                    <span className="text-xs">
+                      {dateRange?.from || dateRange?.to
+                        ? `${dateRange.from ? format(dateRange.from, 'dd/MM') : '...'} - ${dateRange.to ? format(dateRange.to, 'dd/MM') : '...'}`
+                        : 'Date Range'}
+                    </span>
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-3 bg-popover z-50" align="start">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <Label className="text-xs font-medium">Select Date Range</Label>
+                      {(dateRange?.from || dateRange?.to) && (
+                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={() => setDateRange(undefined)}>Clear</Button>
+                      )}
+                    </div>
+                    <Calendar
+                      mode="range"
+                      selected={dateRange}
+                      onSelect={setDateRange}
+                      numberOfMonths={1}
+                      className="rounded-md border pointer-events-auto"
+                    />
+                  </div>
+                </PopoverContent>
+              </Popover>
+              {hasActiveFilters && (
+                <Button variant="ghost" size="sm" className="h-8 text-xs text-muted-foreground hover:text-foreground" onClick={clearFilters}>
+                  <X className="h-3 w-3 mr-1" />Clear all
+                </Button>
+              )}
+            </div>
+          )}
         </DialogHeader>
 
         {/* Content */}
@@ -355,30 +445,40 @@ export default function POITransactionsDialog({
               <div className="animate-spin rounded-full h-6 w-6 sm:h-8 sm:w-8 border-b-2 border-amber-500"></div>
               <span className="ml-2 sm:ml-3 text-sm text-muted-foreground">Loading...</span>
             </div>
-          ) : transactions.length === 0 ? (
+          ) : filteredTransactions.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-32 sm:h-48 text-muted-foreground">
               <AlertTriangle className="h-10 w-10 sm:h-12 sm:w-12 mb-2 sm:mb-3 opacity-30" />
-              <p className="text-sm">No POI transactions found.</p>
+              <p className="text-sm">
+                {hasActiveFilters ? "No transactions match the selected filters." : "No POI transactions found."}
+              </p>
+              {hasActiveFilters && (
+                <Button variant="link" size="sm" className="mt-2 text-xs" onClick={clearFilters}>Clear filters</Button>
+              )}
             </div>
           ) : (
             <ScrollArea className="h-[300px] sm:h-[450px] rounded-md border">
               <div className="overflow-x-auto">
-                <table className="w-full text-sm table-auto min-w-[1000px]">
+                <table className="w-full text-sm table-auto min-w-[1500px]">
                   <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-sm">
                     <tr className="border-b">
-                      <th className="px-3 py-3 text-left font-semibold w-[18%]">Description</th>
-                      <th className="px-3 py-3 text-left font-semibold w-[16%]">Suspicious Reason</th>
-                      <th className="px-3 py-3 text-right font-semibold w-[9%]">Debit</th>
-                      <th className="px-3 py-3 text-right font-semibold w-[9%]">Credit</th>
-                      <th className="px-3 py-3 text-right font-semibold w-[9%]">Balance</th>
-                      <th className="px-3 py-3 text-left font-semibold w-[7%]">Date</th>
-                      <th className="px-3 py-3 text-left font-semibold w-[10%]">Beneficiary</th>
-                      <th className="px-3 py-3 text-left font-semibold w-[11%]">Source File</th>
-                      <th className="px-3 py-3 text-center font-semibold w-[11%]">Select</th>
+                      <th className="px-3 py-3 text-left font-semibold">Description</th>
+                      <th className="px-3 py-3 text-left font-semibold">Suspicious Reason</th>
+                      <th className="px-3 py-3 text-right font-semibold">Debit</th>
+                      <th className="px-3 py-3 text-right font-semibold">Credit</th>
+                      <th className="px-3 py-3 text-right font-semibold">Balance</th>
+                      <th className="px-3 py-3 text-left font-semibold">Date</th>
+                      <th className="px-3 py-3 text-left font-semibold">VPA ID</th>
+                      <th className="px-3 py-3 text-left font-semibold">Phone No</th>
+                      <th className="px-3 py-3 text-left font-semibold">Reference ID</th>
+                      <th className="px-3 py-3 text-left font-semibold">Transaction Type</th>
+                      <th className="px-3 py-3 text-left font-semibold">Remittance Type</th>
+                      <th className="px-3 py-3 text-left font-semibold">Beneficiary</th>
+                      <th className="px-3 py-3 text-left font-semibold">Source File</th>
+                      <th className="px-3 py-3 text-center font-semibold">Select</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {transactions.map((tx, idx) => (
+                    {filteredTransactions.map((tx, idx) => (
                       <tr
                         key={idx}
                         className={cn(
@@ -419,6 +519,27 @@ export default function POITransactionsDialog({
                         </td>
                         <td className="px-3 py-2.5 text-xs text-muted-foreground">
                           {formatDate(tx.date)}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.vpa || '-'}>
+                          {tx.vpa || "-"}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.phone_no || '-'}>
+                          {tx.phone_no || "-"}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[140px]" title={tx.primary_ref_id || '-'}>
+                          {tx.primary_ref_id || "-"}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs">
+                          {tx.transaction_type ? (
+                            <Badge variant="outline" className={cn("text-[10px] font-normal", getTransactionTypeBadgeClass(tx.transaction_type))}>
+                              {tx.transaction_type}
+                            </Badge>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.remittance_type || '-'}>
+                          {tx.remittance_type || "-"}
                         </td>
                         <td className="px-3 py-2.5 text-xs">
                           <span className="whitespace-normal break-words">{tx.beneficiary || "-"}</span>
