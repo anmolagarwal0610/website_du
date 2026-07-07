@@ -26,6 +26,10 @@ export interface TransactionRow {
   date: string;
   transaction_type: string;
   source_file?: string;
+  vpa?: string;
+  phone_no?: string;
+  primary_ref_id?: string;
+  remittance_type?: string;
 }
 
 interface BeneficiaryTransactionsDialogProps {
@@ -261,6 +265,7 @@ export default function BeneficiaryTransactionsDialog({
     if (dataToExport.length === 0) return;
     
     const headers = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'Transaction Type', 'Source File'];
+    const csvHeaders = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Remittance Type', 'Source File'];
     const rows = dataToExport.map(tx => [
       tx.description || '',
       tx.debit || '',
@@ -268,12 +273,16 @@ export default function BeneficiaryTransactionsDialog({
       tx.balance || '',
       tx.beneficiary || '',
       tx.date || '',
+      tx.vpa || '',
+      tx.phone_no || '',
+      tx.primary_ref_id || '',
       tx.transaction_type || '',
+      tx.remittance_type || '',
       tx.source_file || ''
     ]);
     
     const csvContent = [
-      headers.join(','),
+      csvHeaders.join(','),
       ...rows.map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(','))
     ].join('\n');
     
