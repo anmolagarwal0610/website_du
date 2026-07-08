@@ -14,6 +14,11 @@ import BeneficiaryTransactionsDialog, { TransactionRow } from './BeneficiaryTran
 import POITransactionsDialog, { POITransactionRow } from './POITransactionsDialog';
 import EditGroupedNamesDialog, { BeneficiaryEntry, GroupingOverrideResult, PendingClusterState } from './EditGroupedNamesDialog';
 import { useTheme } from 'next-themes';
+import {
+  loadPoiTransactions,
+  loadRawTransactionsForOwner,
+  loadForexTransactions,
+} from '@/utils/beneficiaryExtraction';
 
 interface MergedRange {
   startRow: number;
@@ -209,171 +214,48 @@ export default function ExcelViewer({
     setIsLoadingTransactions(true);
     
     const filesPresent = parseInt(String(row[columnIndices.filesPresentIdx]?.value || '0'));
-    
+    const isInternationalTxn = beneficiaryName.trim().toUpperCase() === 'INTERNATIONAL TXN';
+
     try {
-      if (filesPresent > 1) {
-        // Multi-file: Load POI file
-        setPOIDialogOpen(true);
-        
-        // Mirror backend: re.sub(r'[^\w.-]+', '_', beneficiary.strip())
-        // Replace all chars that are NOT word chars (\w), dots (.), or dashes (-) with underscore
-        const sanitizeBeneficiaryName = (name: string): string => {
-          return name.trim().replace(/[^\w.-]+/g, '_');
-        };
-        
-        // Normalize for fuzzy fallback matching (remove all non-alphanumeric)
-        const normalizeForMatch = (str: string): string => {
-          return str.toLowerCase().replace(/[^a-z0-9]/g, '');
-        };
-        
-        // Construct expected POI filename using backend-identical sanitization
-        const safeBeneficiary = sanitizeBeneficiaryName(beneficiaryName);
-        const expectedPoiFileName = `POI_${safeBeneficiary}.xlsx`;
-        
-        // First try exact match
-        let poiFile = zipData.file(expectedPoiFileName);
-        let matchedFileName = expectedPoiFileName;
-        
-        // If not found, use fuzzy normalized matching as fallback
-        if (!poiFile) {
-          const normalizedBeneficiary = normalizeForMatch(beneficiaryName);
-          const allPoiFiles = Object.keys(zipData.files).filter(
-            name => name.startsWith('POI_') && name.endsWith('.xlsx')
-          );
-          
-          const foundFileName = allPoiFiles.find(fileName => {
-            const namePart = fileName.replace(/^POI_/, '').replace(/\.xlsx$/, '');
-            return normalizeForMatch(namePart) === normalizedBeneficiary;
-          });
-          
-          if (foundFileName) {
-            matchedFileName = foundFileName;
-            poiFile = zipData.file(matchedFileName);
-          }
-        }
-        
-        let poiData: CellData[][] | null = null;
-        
-        // Check cache first (use matched filename for cache key)
-        if (poiDataCache?.has(matchedFileName)) {
-          poiData = poiDataCache.get(matchedFileName)!;
-        } else if (poiFile) {
-          // Load from ZIP
-          const content = await poiFile.async("arraybuffer");
-          poiData = await parseExcelFile(content);
-          onCachePOIData?.(matchedFileName, poiData);
-        }
-        
-        if (poiData && poiData.length > 1) {
-          // Find column indices from POI file header (row 0)
-          const poiHeader = poiData[0];
-          const colMap: Record<string, number> = {};
-          poiHeader.forEach((cell, idx) => {
-            const header = String(cell?.value || '').toLowerCase().trim();
-            colMap[header] = idx;
-          });
-          
-          // Extract transactions (skip header row)
-          const transactions: POITransactionRow[] = [];
-          for (let i = 1; i < poiData.length; i++) {
-            const txRow = poiData[i];
-            transactions.push({
-              description: String(txRow[colMap['description']]?.value || ''),
-              suspicious_reason: String(txRow[colMap['suspicious_reason']]?.value || ''),
-              debit: txRow[colMap['debit']]?.value ?? '',
-              credit: txRow[colMap['credit']]?.value ?? '',
-              balance: txRow[colMap['balance']]?.value ?? '',
-              date: String(txRow[colMap['date']]?.value || ''),
-              beneficiary: String(txRow[colMap['beneficiary']]?.value || ''),
-              source_file: String(txRow[colMap['source_file']]?.value || ''),
-            });
-          }
-          setPOITransactions(transactions);
-        } else {
-          setPOITransactions([]);
-        }
-      } else {
-        // Single-file: Load from raw_transactions file
+      // Special-case: INTERNATIONAL TXN → always show raw dialog with FOREX-filtered rows
+      // (no POI lookup, no alias expansion), for both single- and multi-file cases.
+      if (isInternationalTxn) {
         setDialogOpen(true);
-        
+        const cacheHooks = { rawDataCache, onCacheRawData };
+        if (filesPresent > 1) {
+          const { transactions } = await loadForexTransactions(zipData, null, cacheHooks);
+          setFilteredTransactions(transactions);
+        } else {
+          const sourceFile = findSourceFile(row);
+          const { transactions } = await loadForexTransactions(zipData, sourceFile, cacheHooks);
+          setFilteredTransactions(transactions);
+        }
+      } else if (filesPresent > 1) {
+        setPOIDialogOpen(true);
+        const { transactions } = await loadPoiTransactions(zipData, beneficiaryName, {
+          poiDataCache,
+          onCachePOIData,
+        });
+        setPOITransactions(transactions);
+      } else {
+        setDialogOpen(true);
         const sourceFile = findSourceFile(row);
         if (!sourceFile) {
           setFilteredTransactions([]);
-          setIsLoadingTransactions(false);
           return;
         }
-        
-        // Raw transactions filename: no underscore for spaces
-        const rawFileName = `raw_transactions_${sourceFile}.xlsx`;
-        
-        let rawData: CellData[][] | null = null;
-        
-        // Check cache first
-        if (rawDataCache?.has(rawFileName)) {
-          rawData = rawDataCache.get(rawFileName)!;
-        } else {
-          // Load from ZIP
-          const rawFile = zipData.file(rawFileName);
-          if (rawFile) {
-            const content = await rawFile.async("arraybuffer");
-            rawData = await parseExcelFile(content);
-            onCacheRawData?.(rawFileName, rawData);
-          }
-        }
-        
-        if (rawData && rawData.length > 1) {
-          // Find column indices from raw file header (row 0)
-          const rawHeader = rawData[0];
-          const colMap: Record<string, number> = {};
-          rawHeader.forEach((cell, idx) => {
-            const header = String(cell?.value || '').toLowerCase().trim();
-            colMap[header] = idx;
-          });
-          
-          const beneficiaryColIdx = colMap['beneficiary'];
-          if (beneficiaryColIdx === undefined) {
-            setFilteredTransactions([]);
-            setIsLoadingTransactions(false);
-            return;
-          }
-          
-          // Build search names set (beneficiary + similar names)
-          const searchNames = new Set<string>();
-          searchNames.add(beneficiaryName.toLowerCase().trim());
-          
-          // Get Similar Names from column
-          const similarNamesValue = row[columnIndices.similarNamesIdx]?.value;
-          if (similarNamesValue) {
-            const aliases = String(similarNamesValue)
-              .split(',')
-              .map(a => a.trim().toLowerCase())
-              .filter(a => a.length > 0);
-            aliases.forEach(a => searchNames.add(a));
-          }
-          
-          // Filter transactions matching any of the search names
-          const transactions: TransactionRow[] = [];
-          for (let i = 1; i < rawData.length; i++) {
-            const txRow = rawData[i];
-            const txBeneficiary = String(txRow[beneficiaryColIdx]?.value || '').toLowerCase().trim();
-            
-            if (searchNames.has(txBeneficiary)) {
-              transactions.push({
-                description: String(txRow[colMap['description']]?.value || ''),
-                debit: txRow[colMap['debit']]?.value ?? '',
-                credit: txRow[colMap['credit']]?.value ?? '',
-                balance: txRow[colMap['balance']]?.value ?? '',
-                beneficiary: String(txRow[beneficiaryColIdx]?.value || ''),
-                date: String(txRow[colMap['date']]?.value || ''),
-                transaction_type: String(txRow[colMap['transaction_type']]?.value || ''),
-                source_file: String(txRow[colMap['source_file']]?.value || ''),
-              });
-            }
-          }
-          setFilteredTransactions(transactions);
-        } else {
-          setFilteredTransactions([]);
-        }
+        const similarNamesValue = row[columnIndices.similarNamesIdx]?.value;
+        const aliases = similarNamesValue
+          ? String(similarNamesValue).split(',').map(a => a.trim()).filter(Boolean)
+          : [];
+        const { transactions } = await loadRawTransactionsForOwner(
+          zipData,
+          beneficiaryName,
+          sourceFile,
+          aliases,
+          { rawDataCache, onCacheRawData }
+        );
+        setFilteredTransactions(transactions);
       }
     } catch (error) {
       console.error('Failed to load beneficiary transactions:', error);
