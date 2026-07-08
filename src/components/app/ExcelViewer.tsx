@@ -8,7 +8,6 @@ import { useTranslation } from 'react-i18next';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { CellData } from '@/utils/excelParser';
 import JSZip from 'jszip';
-import { parseExcelFile } from '@/utils/excelParser';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import BeneficiaryTransactionsDialog, { TransactionRow } from './BeneficiaryTransactionsDialog';
 import POITransactionsDialog, { POITransactionRow } from './POITransactionsDialog';
