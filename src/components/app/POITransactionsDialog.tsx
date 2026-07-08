@@ -30,7 +30,6 @@ export interface POITransactionRow {
   vpa?: string;
   phone_no?: string;
   primary_ref_id?: string;
-  remittance_type?: string;
 }
 
 interface POITransactionsDialogProps {
@@ -268,7 +267,7 @@ export default function POITransactionsDialog({
     const dataToExport = filteredTransactions.length > 0 ? filteredTransactions : transactions;
     if (dataToExport.length === 0) return;
 
-    const headers = ['Description', 'Suspicious Reason', 'Debit', 'Credit', 'Balance', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Remittance Type', 'Beneficiary', 'Source File'];
+    const headers = ['Description', 'Suspicious Reason', 'Debit', 'Credit', 'Balance', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Beneficiary', 'Source File'];
     const rows = dataToExport.map(tx => [
       tx.description || '',
       tx.suspicious_reason || '',
@@ -280,7 +279,6 @@ export default function POITransactionsDialog({
       tx.phone_no || '',
       tx.primary_ref_id || '',
       tx.transaction_type || '',
-      tx.remittance_type || '',
       tx.beneficiary || '',
       tx.source_file || ''
     ]);
@@ -471,7 +469,6 @@ export default function POITransactionsDialog({
                       <th className="px-3 py-3 text-left font-semibold">Phone No</th>
                       <th className="px-3 py-3 text-left font-semibold">Reference ID</th>
                       <th className="px-3 py-3 text-left font-semibold">Transaction Type</th>
-                      <th className="px-3 py-3 text-left font-semibold">Remittance Type</th>
                       <th className="px-3 py-3 text-left font-semibold">Beneficiary</th>
                       <th className="px-3 py-3 text-left font-semibold">Source File</th>
                       <th className="px-3 py-3 text-center font-semibold">Select</th>
@@ -537,9 +534,6 @@ export default function POITransactionsDialog({
                           ) : (
                             <span className="text-muted-foreground">-</span>
                           )}
-                        </td>
-                        <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.remittance_type || '-'}>
-                          {tx.remittance_type || "-"}
                         </td>
                         <td className="px-3 py-2.5 text-xs">
                           <span className="whitespace-normal break-words">{tx.beneficiary || "-"}</span>

@@ -12,6 +12,8 @@ import type { TransactionRow } from "./BeneficiaryTransactionsDialog";
 import {
   loadPoiTransactions,
   loadRawTransactionsForOwner,
+  loadForexTransactions,
+  loadRawTransactionsForOwnerStartsWith,
 } from "@/utils/beneficiaryExtraction";
 
 interface FundTrailDetailsPanelProps {
@@ -332,6 +334,42 @@ export default function FundTrailDetailsPanel({
       }
 
       try {
+        // "extra" nodes: never use POI, always search raw files by startsWith on
+        // the beneficiary column across every connected owner.
+        if (p.nodeType === "extra") {
+          if (p.connectedOwnerCount === 0 || !p.connectedOwners?.length) {
+            updateTab(p.nodeId, { status: "ready", kind: "empty" });
+            return;
+          }
+          const merged: TransactionRow[] = [];
+          const matchedNames: string[] = [];
+          for (const owner of p.connectedOwners) {
+            const rawCandidates = [owner?.statementName, owner?.id, owner?.ownerName]
+              .map((v) => (v || "").trim())
+              .filter(Boolean);
+            for (const candidate of rawCandidates) {
+              const res = await loadRawTransactionsForOwnerStartsWith(
+                zipData,
+                candidate,
+                p.nodeId,
+                { rawDataCache, onCacheRawData }
+              );
+              if (res.matchedFileName) {
+                matchedNames.push(res.matchedFileName);
+                merged.push(...res.transactions);
+                break;
+              }
+            }
+          }
+          updateTab(p.nodeId, {
+            status: "ready",
+            kind: "raw",
+            rawRows: merged,
+            matchedFileName: matchedNames.join(", ") || null,
+          });
+          return;
+        }
+
         if (p.connectedOwnerCount === 0) {
           updateTab(p.nodeId, { status: "ready", kind: "empty" });
           return;
@@ -365,20 +403,35 @@ export default function FundTrailDetailsPanel({
           updateTab(p.nodeId, { status: "ready", kind: "empty" });
           return;
         }
+
+        const isInternationalTxn = p.entityName.trim().toUpperCase() === "INTERNATIONAL TXN";
+
         let matchedFileName: string | null = null;
         let transactions: TransactionRow[] = [];
         for (const candidate of rawCandidates) {
-          const res = await loadRawTransactionsForOwner(
-            zipData,
-            p.entityName,
-            candidate,
-            [],
-            { rawDataCache, onCacheRawData }
-          );
-          if (res.matchedFileName) {
-            matchedFileName = res.matchedFileName;
-            transactions = res.transactions;
-            break;
+          if (isInternationalTxn) {
+            const res = await loadForexTransactions(zipData, candidate, {
+              rawDataCache,
+              onCacheRawData,
+            });
+            if (res.matchedFileNames.length > 0) {
+              matchedFileName = res.matchedFileNames[0];
+              transactions = res.transactions;
+              break;
+            }
+          } else {
+            const res = await loadRawTransactionsForOwner(
+              zipData,
+              p.entityName,
+              candidate,
+              [],
+              { rawDataCache, onCacheRawData }
+            );
+            if (res.matchedFileName) {
+              matchedFileName = res.matchedFileName;
+              transactions = res.transactions;
+              break;
+            }
           }
         }
         updateTab(p.nodeId, {
