@@ -2,7 +2,6 @@ import type JSZip from "jszip";
 import { parseExcelFile, CellData } from "@/utils/excelParser";
 import type { POITransactionRow } from "@/components/app/POITransactionsDialog";
 import type { TransactionRow } from "@/components/app/BeneficiaryTransactionsDialog";
-import { listPreviousRawEntries } from "@/utils/rawFiles";
 
 // Mirror backend: re.sub(r'[^\w.-]+', '_', beneficiary.strip())
 export const sanitizeBeneficiaryName = (name: string): string =>
@@ -95,6 +94,7 @@ export async function loadPoiTransactions(
       vpa: String(txRow[colMap["vpa"]]?.value || ""),
       phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
       primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
+      remittance_type: String(txRow[colMap["remittance_type"]]?.value || ""),
     });
   }
 
@@ -110,7 +110,7 @@ export interface RawExtractionResult {
  * Find raw_transactions_<owner>.xlsx in the zip using flexible matching.
  * Tries: exact base, normalized base, and prefix/suffix variants.
  */
-export function findRawFile(zipData: JSZip, ownerKey: string): { name: string; file: JSZip.JSZipObject } | null {
+function findRawFile(zipData: JSZip, ownerKey: string): { name: string; file: JSZip.JSZipObject } | null {
   const baseKey = stripExt(ownerKey).trim();
   const candidates = [
     `raw_transactions_${baseKey}.xlsx`,
@@ -199,143 +199,8 @@ export async function loadRawTransactionsForOwner(
         vpa: String(txRow[colMap["vpa"]]?.value || ""),
         phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
         primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
+        remittance_type: String(txRow[colMap["remittance_type"]]?.value || ""),
       });
-    }
-  }
-
-  return { matchedFileName: found.name, transactions };
-}
-
-// ---------------------------------------------------------------------------
-// Helpers added for INTERNATIONAL TXN (FOREX) and Fund Trail "extra" nodes.
-// ---------------------------------------------------------------------------
-
-async function loadRawFileRows(
-  zipData: JSZip,
-  entry: { name: string; file: JSZip.JSZipObject },
-  hooks: CacheHooks
-): Promise<CellData[][] | null> {
-  if (hooks.rawDataCache?.has(entry.name)) {
-    return hooks.rawDataCache.get(entry.name)!;
-  }
-  const content = await entry.file.async("arraybuffer");
-  const data = await parseExcelFile(content);
-  hooks.onCacheRawData?.(entry.name, data);
-  return data;
-}
-
-function buildRawColMap(header: CellData[]): Record<string, number> {
-  const colMap: Record<string, number> = {};
-  header.forEach((cell, idx) => {
-    const h = String(cell?.value || "").toLowerCase().trim();
-    colMap[h] = idx;
-  });
-  return colMap;
-}
-
-function projectRawRow(txRow: CellData[], colMap: Record<string, number>): TransactionRow {
-  const beneficiaryColIdx = colMap["beneficiary"];
-  return {
-    description: String(txRow[colMap["description"]]?.value || ""),
-    debit: txRow[colMap["debit"]]?.value ?? "",
-    credit: txRow[colMap["credit"]]?.value ?? "",
-    balance: txRow[colMap["balance"]]?.value ?? "",
-    beneficiary: String(txRow[beneficiaryColIdx]?.value || ""),
-    date: String(txRow[colMap["date"]]?.value || ""),
-    transaction_type: String(txRow[colMap["transaction_type"]]?.value || ""),
-    source_file: String(txRow[colMap["source_file"]]?.value || ""),
-    vpa: String(txRow[colMap["vpa"]]?.value || ""),
-    phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
-    primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
-  };
-}
-
-export interface ForexExtractionResult {
-  matchedFileNames: string[];
-  transactions: TransactionRow[];
-}
-
-/**
- * Load all rows across the given raw file(s) whose transaction_type == "FOREX".
- * If `ownerKey` is provided, look up that single raw file; otherwise scan
- * every raw_transactions_*.xlsx in the ZIP (deduped via listPreviousRawEntries).
- */
-export async function loadForexTransactions(
-  zipData: JSZip,
-  ownerKey: string | null,
-  hooks: CacheHooks = {}
-): Promise<ForexExtractionResult> {
-  const targets: { name: string; file: JSZip.JSZipObject }[] = [];
-
-  if (ownerKey) {
-    const found = findRawFile(zipData, ownerKey);
-    if (found) targets.push(found);
-  } else {
-    for (const entry of listPreviousRawEntries(zipData)) {
-      const file = zipData.file(entry.zipFileName);
-      if (file) targets.push({ name: entry.zipFileName, file });
-    }
-  }
-
-  const matchedFileNames: string[] = [];
-  const transactions: TransactionRow[] = [];
-
-  for (const target of targets) {
-    const rawData = await loadRawFileRows(zipData, target, hooks);
-    if (!rawData || rawData.length < 2) continue;
-    const colMap = buildRawColMap(rawData[0]);
-    const txTypeIdx = colMap["transaction_type"];
-    if (txTypeIdx === undefined) continue;
-
-    let matched = false;
-    for (let i = 1; i < rawData.length; i++) {
-      const txRow = rawData[i];
-      const txType = String(txRow[txTypeIdx]?.value || "").trim().toUpperCase();
-      if (txType === "FOREX") {
-        transactions.push(projectRawRow(txRow, colMap));
-        matched = true;
-      }
-    }
-    if (matched) matchedFileNames.push(target.name);
-  }
-
-  return { matchedFileNames, transactions };
-}
-
-/**
- * Load raw rows from a single owner's raw file whose beneficiary column
- * value starts with `prefix` (case-sensitive uppercase match). Used for
- * fund-trail "extra" nodes (e.g. "CASH CREDIT", "ATM DEBIT").
- */
-export async function loadRawTransactionsForOwnerStartsWith(
-  zipData: JSZip,
-  ownerKey: string,
-  prefix: string,
-  hooks: CacheHooks = {}
-): Promise<RawExtractionResult> {
-  const found = findRawFile(zipData, ownerKey);
-  if (!found) return { matchedFileName: null, transactions: [] };
-
-  const rawData = await loadRawFileRows(zipData, found, hooks);
-  if (!rawData || rawData.length < 2) {
-    return { matchedFileName: found.name, transactions: [] };
-  }
-
-  const colMap = buildRawColMap(rawData[0]);
-  const beneficiaryColIdx = colMap["beneficiary"];
-  if (beneficiaryColIdx === undefined) {
-    return { matchedFileName: found.name, transactions: [] };
-  }
-
-  const needle = prefix.trim().toUpperCase();
-  if (!needle) return { matchedFileName: found.name, transactions: [] };
-
-  const transactions: TransactionRow[] = [];
-  for (let i = 1; i < rawData.length; i++) {
-    const txRow = rawData[i];
-    const txBeneficiary = String(txRow[beneficiaryColIdx]?.value || "").trim().toUpperCase();
-    if (txBeneficiary.startsWith(needle)) {
-      transactions.push(projectRawRow(txRow, colMap));
     }
   }
 
