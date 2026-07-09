@@ -1,72 +1,89 @@
-# Refactor: Storage Paths Instead of Signed URLs for Job Creation
+## Scope
 
-## Goal
-Stop generating expiring signed URLs when handing a ZIP off to the FastAPI backend. Send the raw Supabase storage path (`userId/sessionId/file.zip`) under a new `storagePath` key. The backend now downloads via the service-role key.
+Six connected changes across the beneficiary/POI transaction dialogs, the "View Summary" (ExcelViewer) drill-down, and the Fund Trail node-click panel.
 
-## Scope (what gets touched)
+---
 
-### Frontend — primary upload + job creation flow
-1. **`src/lib/uploadInput.ts`**
-   - Stop calling `createSignedUrl` for the input ZIP.
-   - Change return shape from `{ zipPath, signedUrl }` → `{ storagePath }`.
-   - Keep saving `input_zip_url = zipPath` on `cases` (already a path — unchanged).
+### 1. POI dialog — add Transaction Type filter (Overall Beneficiaries top table)
 
-2. **`src/lib/startJob.ts`**
-   - Rename parameter `signedUrl` → `storagePath`.
-   - Persist `jobs.input_url = storagePath` (column kept as-is to avoid a migration; it now stores a path).
-   - POST body to `${backendUrl}/jobs/pickup` becomes:
-     ```json
-     { "job_id", "task", "storagePath", "sessionId", "userId" }
-     ```
-     (drop `zipUrl`).
+`ExcelViewer.tsx` opens `POITransactionsDialog` for multi-file beneficiaries but its inline POI loader doesn't populate `transaction_type`, so the Type filter never appears. Fix:
 
-3. **`src/hooks/useStartJob.ts`**
-   - Consume the new `{ storagePath }` return and pass it to `startJob`.
+- In `ExcelViewer.handleBeneficiaryClick`, when building POI rows, also read `transaction_type`, `vpa`, `phone_no`, `primary_ref_id` from `colMap` (mirror what `loadPoiTransactions` already does).
+- The Type filter UI in `POITransactionsDialog.tsx` already exists — it will start appearing once `transaction_type` is populated.
 
-### Frontend — admin retry path
-4. **`src/pages/app/AdminCases.tsx`** (`handleRetry`)
-   - Remove the `createSignedUrl` call. Resolve `pathToSign` exactly as today (handles legacy http(s) `input_zip_url` values), then pass that **path** directly to `startJob(task, pathToSign, ...)`.
-   - Legacy rows whose `input_zip_url` is still a full signed URL: extract the storage path with the existing regex; if extraction fails, surface a clear error ("Re-upload required — legacy signed URL").
+---
 
-### Edge Functions that call the backend
-5. **`supabase/functions/initial-parse-files/index.ts`**
-   - Drop the `createSignedUrl(pdfZipPath, 3600)` block.
-   - POST body to backend `/initial-parse/` (and the support-ticket payload on failure) sends `storagePath: pdfZipPath` instead of `zipUrl`.
+### 2. RCA + fix for empty VPA / Phone No / Reference ID
 
-6. **`supabase/functions/final-analysis-files/index.ts`**
-   - Drop the `createSignedUrl(finalZipPath, 3600)` block.
-   - POST body to backend `/final-analysis/` (and the support-ticket payload on failure) sends `storagePath: finalZipPath` instead of `zipUrl`.
+**Root cause:** `ExcelViewer.tsx` (used by "View Summary" and the Overall Beneficiaries top-table clicks) has its own inline POI + raw extractors (lines ~280–289 and ~361–370). The earlier change only updated `src/utils/beneficiaryExtraction.ts`, so any flow that goes through `ExcelViewer` still drops the new columns. Data is present in the source Excel — it's simply never read.
 
-### Edge Function that receives the backend webhook
-7. **`supabase/functions/job-webhook/index.ts`**
-   - The CSV-extract helper currently does `fetch(zipUrl)` on `payload.input_url`. After the change, `input_url` is a storage path, not a URL.
-   - Update it to download via `supabase.storage.from('case-files').download(storagePath)` using the service role key (already available in this function).
-   - Keep a backward-compat branch: if the value starts with `http://`/`https://`, fall back to `fetch` so in-flight jobs created before the deploy still succeed.
+**Fix (ExcelViewer.tsx `handleBeneficiaryClick`):**
 
-### What we intentionally do NOT touch
-- `get-result-file`, `get-result-artifacts`, `CaseAnalysisResults`, `CaseDetail`, `RaiseTicket`, `CaseReview` — these generate signed URLs for **browser** downloads/previews of result/CSV/attachment files. The backend isn't involved. Leave them alone.
-- DB schema: `jobs.input_url` and `cases.input_zip_url` columns stay; their semantics are already path-shaped in `cases`, and we simply stop putting URLs in `jobs.input_url`.
-- `send-support-ticket` still accepts `zipUrl` for the admin email body — we'll pass the storage path through under the same key (it's just a string the email renders).
+- POI transaction push: add `vpa`, `phone_no`, `primary_ref_id`, `transaction_type` from `colMap`.
+- Raw transaction push: add `vpa`, `phone_no`, `primary_ref_id` from `colMap`.
+- Remove `remittance_type` end-to-end (see change 2b).
 
-## Backend payload contract (after change)
-```json
-POST {BACKEND_API_URL}/jobs/pickup
-{
-  "job_id": "uuid",
-  "task": "initial-parse" | "final-analysis" | "parse-statements",
-  "sessionId": "case-uuid",
-  "storagePath": "user_789/case_123/case_<id>_<ts>.zip",
-  "userId": "user_789"
-}
-```
-Same `storagePath` key on `/initial-parse/` and `/final-analysis/` endpoints invoked from the two edge functions.
+**2b. Remove `remittance_type` everywhere it was added:**
 
-## Rollout / compatibility notes
-- Single deploy: frontend + 3 edge functions ship together.
-- `job-webhook` retains URL fallback for ~1 job cycle so any job that was started right before the deploy still completes.
-- No DB migration required.
+- `BeneficiaryTransactionsDialog.tsx`: drop the field from `TransactionRow`, table header/body, CSV headers + row export, and any badge/formatting.
+- `POITransactionsDialog.tsx`: same — drop from `POITransactionRow`, table, CSV.
+- `src/utils/beneficiaryExtraction.ts`: remove `remittance_type` from both extractors (`loadPoiTransactions`, `loadRawTransactionsForOwner`) and from the `POITransactionRow` / `TransactionRow` shape usage.
 
-## Verification
-- Start a fresh analysis end-to-end (initial-parse → review → final-analysis) and confirm backend logs show successful downloads via service role.
-- Admin "Retry" on an old case: confirm path extraction works and backend picks the job up.
-- Backend webhook arrives → `job-webhook` extracts CSVs successfully from storage path.
+**Final column order (before Source):** `… Date, VPA ID, Phone No, Reference ID, Transaction Type, Source File …`
+
+---
+
+### 3. "INTERNATIONAL TXN" special-casing
+
+Applies to both the "View Summary" drill-down (`ExcelViewer.handleBeneficiaryClick`) and the top table of Overall Beneficiaries.
+
+Rule: when the clicked beneficiary name (case-insensitive, trimmed) equals `INTERNATIONAL TXN`:
+
+- **Files Present > 1:** unchanged — open POI dialog with `POI_INTERNATIONAL_TXN.xlsx` (existing sanitize/fuzzy lookup).
+- **Files Present == 1 (individual flow):** override the raw-file filter — instead of matching on `beneficiary` column and Alias members, open the raw file and return rows where `transaction_type` (case-insensitive) equals `FOREX`. Ignore the Similar Names column entirely.
+
+Implementation:
+
+- Introduce a helper `loadForexTransactionsForOwner(zipData, ownerKey, hooks)` in `beneficiaryExtraction.ts` that reuses the existing `findRawFile` + cache logic but filters by `transaction_type === 'FOREX'` and skips alias handling.
+- In `ExcelViewer.handleBeneficiaryClick`, in the `else` (single-file) branch, detect `INTERNATIONAL TXN` and call the FOREX loader instead of the existing beneficiary-name filter.
+
+---
+
+### 4. Fund Trail — support `nodeType: "extra"` clicks + INTERNATIONAL TXN override
+
+Location: `src/components/app/FundTrailDetailsPanel.tsx`, function `loadDataForTab`.
+
+Current behaviour: only handles `connectedOwnerCount` (0 / 1 / >1) and always searches by `entityName` in the `beneficiary` column.
+
+New logic (checked in this order):
+
+**A. INTERNATIONAL TXN override** (applies for both `beneficiary` and `extra` node types)
+
+- If `entityName === 'INTERNATIONAL TXN'`:
+  - `connectedOwnerCount > 1` → existing POI flow (`POI_INTERNATIONAL_TXN.xlsx`).
+  - `connectedOwnerCount == 1` → run the FOREX filter (change 3) against that single owner's raw file.
+
+**B. `nodeType === 'extra'` (non-INTERNATIONAL)**
+
+- Ignore `connectedOwnerCount` for routing; always search individual raw file(s) for every owner in `connectedOwners`.
+- Matching rule: case-sensitive `**startsWith(nodeId)**` against the raw file's `beneficiary` column (not exact equality, no alias expansion). Example: `CASH CREDIT` matches `CASH CREDIT BY "THIRUNAVUKKARASU M"`; `ATM DEBIT` matches `ATM DEBIT "ATM CASH"`.
+- Collect matches across all connected owners' raw files, tag each row with its `source_file`, and render in the existing raw transactions tab. If multiple owners, concatenate results.
+
+**C. `nodeType === 'beneficiary'**` — unchanged (POI when >1 owner, raw beneficiary-name filter otherwise), except it still honors the INTERNATIONAL TXN override in A.
+
+Implementation notes:
+
+- Add a `loadRawTransactionsStartsWith(zipData, nodeId, ownerKey, hooks)` helper in `beneficiaryExtraction.ts` (same file lookup, different row predicate: `txBeneficiaryOriginalCase.startsWith(nodeId)`).
+- In `FundTrailDetailsPanel`, add a small orchestrator that iterates `connectedOwners`, aggregates rows, and updates the tab with `kind: "raw"`. Keep the existing tab / cache plumbing.
+
+---
+
+## Technical Summary (files touched)
+
+- `src/utils/beneficiaryExtraction.ts` — remove `remittance_type`; add `loadForexTransactionsForOwner`; add `loadRawTransactionsStartsWith`.
+- `src/components/app/ExcelViewer.tsx` — populate new fields in inline POI + raw extractors; add INTERNATIONAL TXN branch (single-file → FOREX filter).
+- `src/components/app/POITransactionsDialog.tsx` — drop `remittance_type` column/CSV/type.
+- `src/components/app/BeneficiaryTransactionsDialog.tsx` — drop `remittance_type` column/CSV/type.
+- `src/components/app/FundTrailDetailsPanel.tsx` — INTERNATIONAL TXN override, `extra` node startsWith logic across all connected owners.
+
+No backend / DB / edge function changes. Clearly mention the changes made

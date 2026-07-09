@@ -90,6 +90,10 @@ export async function loadPoiTransactions(
       date: String(txRow[colMap["date"]]?.value || ""),
       beneficiary: String(txRow[colMap["beneficiary"]]?.value || ""),
       source_file: String(txRow[colMap["source_file"]]?.value || ""),
+      transaction_type: String(txRow[colMap["transaction_type"]]?.value || ""),
+      vpa: String(txRow[colMap["vpa"]]?.value || ""),
+      phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
+      primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
     });
   }
 
@@ -191,9 +195,122 @@ export async function loadRawTransactionsForOwner(
         date: String(txRow[colMap["date"]]?.value || ""),
         transaction_type: String(txRow[colMap["transaction_type"]]?.value || ""),
         source_file: String(txRow[colMap["source_file"]]?.value || ""),
+        vpa: String(txRow[colMap["vpa"]]?.value || ""),
+        phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
+        primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
       });
     }
   }
 
+  return { matchedFileName: found.name, transactions };
+}
+
+/**
+ * Load transactions from a single owner's raw file where transaction_type == 'FOREX'.
+ * Used for the INTERNATIONAL TXN override (ignores beneficiary column and aliases).
+ */
+export async function loadForexTransactionsForOwner(
+  zipData: JSZip,
+  ownerKey: string,
+  hooks: CacheHooks = {}
+): Promise<RawExtractionResult> {
+  const found = findRawFile(zipData, ownerKey);
+  if (!found) return { matchedFileName: null, transactions: [] };
+
+  let rawData: CellData[][] | null = null;
+  if (hooks.rawDataCache?.has(found.name)) {
+    rawData = hooks.rawDataCache.get(found.name)!;
+  } else {
+    const content = await found.file.async("arraybuffer");
+    rawData = await parseExcelFile(content);
+    hooks.onCacheRawData?.(found.name, rawData);
+  }
+  if (!rawData || rawData.length < 2) return { matchedFileName: found.name, transactions: [] };
+
+  const header = rawData[0];
+  const colMap: Record<string, number> = {};
+  header.forEach((cell, idx) => {
+    colMap[String(cell?.value || "").toLowerCase().trim()] = idx;
+  });
+  const typeIdx = colMap["transaction_type"];
+  const beneficiaryColIdx = colMap["beneficiary"];
+  if (typeIdx === undefined) return { matchedFileName: found.name, transactions: [] };
+
+  const transactions: TransactionRow[] = [];
+  for (let i = 1; i < rawData.length; i++) {
+    const txRow = rawData[i];
+    const txType = String(txRow[typeIdx]?.value || "").trim().toUpperCase();
+    if (txType === "FOREX") {
+      transactions.push({
+        description: String(txRow[colMap["description"]]?.value || ""),
+        debit: txRow[colMap["debit"]]?.value ?? "",
+        credit: txRow[colMap["credit"]]?.value ?? "",
+        balance: txRow[colMap["balance"]]?.value ?? "",
+        beneficiary: beneficiaryColIdx !== undefined ? String(txRow[beneficiaryColIdx]?.value || "") : "",
+        date: String(txRow[colMap["date"]]?.value || ""),
+        transaction_type: String(txRow[typeIdx]?.value || ""),
+        source_file: String(txRow[colMap["source_file"]]?.value || ""),
+        vpa: String(txRow[colMap["vpa"]]?.value || ""),
+        phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
+        primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
+      });
+    }
+  }
+  return { matchedFileName: found.name, transactions };
+}
+
+/**
+ * Load transactions from a single owner's raw file where the `beneficiary`
+ * column (case-sensitive) startsWith the provided `nodeId`. No alias expansion.
+ * Used for Fund Trail `extra` node clicks (e.g. "CASH CREDIT", "ATM DEBIT").
+ */
+export async function loadRawTransactionsStartsWith(
+  zipData: JSZip,
+  nodeId: string,
+  ownerKey: string,
+  hooks: CacheHooks = {}
+): Promise<RawExtractionResult> {
+  const found = findRawFile(zipData, ownerKey);
+  if (!found) return { matchedFileName: null, transactions: [] };
+
+  let rawData: CellData[][] | null = null;
+  if (hooks.rawDataCache?.has(found.name)) {
+    rawData = hooks.rawDataCache.get(found.name)!;
+  } else {
+    const content = await found.file.async("arraybuffer");
+    rawData = await parseExcelFile(content);
+    hooks.onCacheRawData?.(found.name, rawData);
+  }
+  if (!rawData || rawData.length < 2) return { matchedFileName: found.name, transactions: [] };
+
+  const header = rawData[0];
+  const colMap: Record<string, number> = {};
+  header.forEach((cell, idx) => {
+    colMap[String(cell?.value || "").toLowerCase().trim()] = idx;
+  });
+  const beneficiaryColIdx = colMap["beneficiary"];
+  if (beneficiaryColIdx === undefined) return { matchedFileName: found.name, transactions: [] };
+
+  const prefix = nodeId.trim();
+  const transactions: TransactionRow[] = [];
+  for (let i = 1; i < rawData.length; i++) {
+    const txRow = rawData[i];
+    const txBeneficiary = String(txRow[beneficiaryColIdx]?.value || "").trim();
+    if (txBeneficiary.startsWith(prefix)) {
+      transactions.push({
+        description: String(txRow[colMap["description"]]?.value || ""),
+        debit: txRow[colMap["debit"]]?.value ?? "",
+        credit: txRow[colMap["credit"]]?.value ?? "",
+        balance: txRow[colMap["balance"]]?.value ?? "",
+        beneficiary: txBeneficiary,
+        date: String(txRow[colMap["date"]]?.value || ""),
+        transaction_type: String(txRow[colMap["transaction_type"]]?.value || ""),
+        source_file: String(txRow[colMap["source_file"]]?.value || ""),
+        vpa: String(txRow[colMap["vpa"]]?.value || ""),
+        phone_no: String(txRow[colMap["phone_no"]]?.value || ""),
+        primary_ref_id: String(txRow[colMap["primary_ref_id"]]?.value || ""),
+      });
+    }
+  }
   return { matchedFileName: found.name, transactions };
 }
