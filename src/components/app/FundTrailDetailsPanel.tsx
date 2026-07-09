@@ -12,6 +12,8 @@ import type { TransactionRow } from "./BeneficiaryTransactionsDialog";
 import {
   loadPoiTransactions,
   loadRawTransactionsForOwner,
+  loadForexTransactionsForOwner,
+  loadRawTransactionsStartsWith,
 } from "@/utils/beneficiaryExtraction";
 
 interface FundTrailDetailsPanelProps {
@@ -332,6 +334,76 @@ export default function FundTrailDetailsPanel({
       }
 
       try {
+        const isInternational = p.entityName.trim().toUpperCase() === "INTERNATIONAL TXN";
+
+        // INTERNATIONAL TXN override (applies to both beneficiary and extra node types)
+        if (isInternational) {
+          if (p.connectedOwnerCount > 1) {
+            const { matchedFileName, transactions } = await loadPoiTransactions(
+              zipData,
+              p.entityName,
+              { poiDataCache, onCachePOIData }
+            );
+            updateTab(p.nodeId, { status: "ready", kind: "poi", poiRows: transactions, matchedFileName });
+            return;
+          }
+          if (p.connectedOwnerCount === 1) {
+            const owner = p.connectedOwners[0];
+            const rawCandidates = [owner?.statementName, owner?.id, owner?.ownerName]
+              .map((v) => (v || "").trim())
+              .filter(Boolean);
+            let matchedFileName: string | null = null;
+            let transactions: TransactionRow[] = [];
+            for (const candidate of rawCandidates) {
+              const res = await loadForexTransactionsForOwner(zipData, candidate, { rawDataCache, onCacheRawData });
+              if (res.matchedFileName) {
+                matchedFileName = res.matchedFileName;
+                transactions = res.transactions;
+                break;
+              }
+            }
+            updateTab(p.nodeId, { status: "ready", kind: "raw", rawRows: transactions, matchedFileName });
+            return;
+          }
+          updateTab(p.nodeId, { status: "ready", kind: "empty" });
+          return;
+        }
+
+        // Extra node type: startsWith match across all connected owners' raw files
+        if (p.nodeType === "extra") {
+          if (p.connectedOwnerCount === 0) {
+            updateTab(p.nodeId, { status: "ready", kind: "empty" });
+            return;
+          }
+          const aggregated: TransactionRow[] = [];
+          const matchedFiles: string[] = [];
+          for (const owner of p.connectedOwners) {
+            const rawCandidates = [owner?.statementName, owner?.id, owner?.ownerName]
+              .map((v) => (v || "").trim())
+              .filter(Boolean);
+            for (const candidate of rawCandidates) {
+              const res = await loadRawTransactionsStartsWith(
+                zipData,
+                p.nodeId,
+                candidate,
+                { rawDataCache, onCacheRawData }
+              );
+              if (res.matchedFileName) {
+                if (!matchedFiles.includes(res.matchedFileName)) matchedFiles.push(res.matchedFileName);
+                aggregated.push(...res.transactions);
+                break;
+              }
+            }
+          }
+          updateTab(p.nodeId, {
+            status: "ready",
+            kind: "raw",
+            rawRows: aggregated,
+            matchedFileName: matchedFiles.join(", ") || null,
+          });
+          return;
+        }
+
         if (p.connectedOwnerCount === 0) {
           updateTab(p.nodeId, { status: "ready", kind: "empty" });
           return;

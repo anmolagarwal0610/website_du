@@ -29,7 +29,6 @@ export interface TransactionRow {
   vpa?: string;
   phone_no?: string;
   primary_ref_id?: string;
-  remittance_type?: string;
 }
 
 interface BeneficiaryTransactionsDialogProps {
@@ -264,8 +263,7 @@ export default function BeneficiaryTransactionsDialog({
     const dataToExport = filteredTransactions.length > 0 ? filteredTransactions : transactions;
     if (dataToExport.length === 0) return;
     
-    const headers = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'Transaction Type', 'Source File'];
-    const csvHeaders = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Remittance Type', 'Source File'];
+    const csvHeaders = ['Description', 'Debit', 'Credit', 'Balance', 'Beneficiary', 'Date', 'VPA ID', 'Phone No', 'Reference ID', 'Transaction Type', 'Source File'];
     const rows = dataToExport.map(tx => [
       tx.description || '',
       tx.debit || '',
@@ -277,7 +275,6 @@ export default function BeneficiaryTransactionsDialog({
       tx.phone_no || '',
       tx.primary_ref_id || '',
       tx.transaction_type || '',
-      tx.remittance_type || '',
       tx.source_file || ''
     ]);
     
@@ -528,7 +525,7 @@ export default function BeneficiaryTransactionsDialog({
           ) : (
               <ScrollArea className="h-[300px] sm:h-[400px] rounded-md border">
               <div className="overflow-x-auto">
-                <table className="w-full text-sm table-auto min-w-[1400px]">
+                <table className="w-full text-sm table-auto min-w-[1300px]">
                   <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-sm">
                   <tr className="border-b">
                     <th className="px-3 py-3 text-left font-semibold">Description</th>
@@ -541,7 +538,6 @@ export default function BeneficiaryTransactionsDialog({
                     <th className="px-3 py-3 text-left font-semibold">Phone No</th>
                     <th className="px-3 py-3 text-left font-semibold">Reference ID</th>
                     <th className="px-3 py-3 text-left font-semibold">Transaction Type</th>
-                    <th className="px-3 py-3 text-left font-semibold">Remittance Type</th>
                     <th className="px-3 py-3 text-left font-semibold">Source File</th>
                     <th className="px-3 py-3 text-center font-semibold">Select</th>
                   </tr>
@@ -613,9 +609,6 @@ export default function BeneficiaryTransactionsDialog({
                         ) : (
                           <span className="text-muted-foreground">-</span>
                         )}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[120px]" title={tx.remittance_type || '-'}>
-                        {tx.remittance_type || "-"}
                       </td>
                       <td className="px-3 py-2.5 text-xs text-muted-foreground truncate max-w-[150px]" title={tx.source_file || '-'}>
                         {tx.source_file || "-"}

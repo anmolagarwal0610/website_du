@@ -13,6 +13,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import BeneficiaryTransactionsDialog, { TransactionRow } from './BeneficiaryTransactionsDialog';
 import POITransactionsDialog, { POITransactionRow } from './POITransactionsDialog';
 import EditGroupedNamesDialog, { BeneficiaryEntry, GroupingOverrideResult, PendingClusterState } from './EditGroupedNamesDialog';
+import { loadForexTransactionsForOwner } from '@/utils/beneficiaryExtraction';
 import { useTheme } from 'next-themes';
 
 interface MergedRange {
@@ -286,6 +287,10 @@ export default function ExcelViewer({
               date: String(txRow[colMap['date']]?.value || ''),
               beneficiary: String(txRow[colMap['beneficiary']]?.value || ''),
               source_file: String(txRow[colMap['source_file']]?.value || ''),
+              transaction_type: String(txRow[colMap['transaction_type']]?.value || ''),
+              vpa: String(txRow[colMap['vpa']]?.value || ''),
+              phone_no: String(txRow[colMap['phone_no']]?.value || ''),
+              primary_ref_id: String(txRow[colMap['primary_ref_id']]?.value || ''),
             });
           }
           setPOITransactions(transactions);
@@ -302,7 +307,19 @@ export default function ExcelViewer({
           setIsLoadingTransactions(false);
           return;
         }
-        
+
+        // INTERNATIONAL TXN override: single-file → filter raw file by transaction_type == 'FOREX'
+        if (beneficiaryName.trim().toUpperCase() === 'INTERNATIONAL TXN') {
+          const { transactions } = await loadForexTransactionsForOwner(
+            zipData,
+            sourceFile,
+            { rawDataCache, onCacheRawData }
+          );
+          setFilteredTransactions(transactions);
+          setIsLoadingTransactions(false);
+          return;
+        }
+
         // Raw transactions filename: no underscore for spaces
         const rawFileName = `raw_transactions_${sourceFile}.xlsx`;
         
@@ -367,6 +384,9 @@ export default function ExcelViewer({
                 date: String(txRow[colMap['date']]?.value || ''),
                 transaction_type: String(txRow[colMap['transaction_type']]?.value || ''),
                 source_file: String(txRow[colMap['source_file']]?.value || ''),
+                vpa: String(txRow[colMap['vpa']]?.value || ''),
+                phone_no: String(txRow[colMap['phone_no']]?.value || ''),
+                primary_ref_id: String(txRow[colMap['primary_ref_id']]?.value || ''),
               });
             }
           }

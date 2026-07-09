@@ -1,53 +1,89 @@
-## Goal
+## Scope
 
-Make the POI and non-POI beneficiary transaction dialogs consistent, and surface four new fields (`remittance_type`, `vpa`, `phone_no`, `primary_ref_id`) coming from `POI_*.xlsx` and `raw_transactions_*.xlsx`.
+Six connected changes across the beneficiary/POI transaction dialogs, the "View Summary" (ExcelViewer) drill-down, and the Fund Trail node-click panel.
 
-## Changes
+---
 
-### 1. `src/utils/beneficiaryExtraction.ts`
+### 1. POI dialog — add Transaction Type filter (Overall Beneficiaries top table)
 
-Extend both extractors to read the new columns from the sheet header (case-insensitive keys already lowercased), pulling:
+`ExcelViewer.tsx` opens `POITransactionsDialog` for multi-file beneficiaries but its inline POI loader doesn't populate `transaction_type`, so the Type filter never appears. Fix:
 
-- `vpa`
-- `phone_no`
-- `primary_ref_id`
-- `remittance_type`
-- `transaction_type` (add to POI extractor — currently only in raw extractor)
+- In `ExcelViewer.handleBeneficiaryClick`, when building POI rows, also read `transaction_type`, `vpa`, `phone_no`, `primary_ref_id` from `colMap` (mirror what `loadPoiTransactions` already does).
+- The Type filter UI in `POITransactionsDialog.tsx` already exists — it will start appearing once `transaction_type` is populated.
 
-Populate them on every returned row, defaulting to `""` when missing so old zips still work.
+---
 
-### 2. `src/components/app/POITransactionsDialog.tsx`
+### 2. RCA + fix for empty VPA / Phone No / Reference ID
 
-- Extend `POITransactionRow` with `transaction_type`, `vpa`, `phone_no`, `primary_ref_id`, `remittance_type` (all optional strings).
-- Add the same **Transaction Type multi-select** and **Date Range** filter block from `BeneficiaryTransactionsDialog` (identical UI, same filter/reset semantics, badge count "N of M").
-- Reuse the same `parseTransactionDate`, `uniqueTypes`, `filteredTransactions`, `getTransactionTypeBadgeClass` logic.
-- Update `selectedTxIndices` to index into `filteredTransactions` (mapping back to the original index for trace lookup — mirror the non-POI dialog).
-- Update the table columns to the unified sequence:
-`Description | Suspicious Reason | Debit | Credit | Balance | Date | VPA ID | Phone No | Reference ID | Transaction Type | Remittance Type | Beneficiary | Source File | Select`
-- Update the CSV export headers/rows to match.
+**Root cause:** `ExcelViewer.tsx` (used by "View Summary" and the Overall Beneficiaries top-table clicks) has its own inline POI + raw extractors (lines ~280–289 and ~361–370). The earlier change only updated `src/utils/beneficiaryExtraction.ts`, so any flow that goes through `ExcelViewer` still drops the new columns. Data is present in the source Excel — it's simply never read.
 
-### 3. `src/components/app/BeneficiaryTransactionsDialog.tsx`
+**Fix (ExcelViewer.tsx `handleBeneficiaryClick`):**
 
-- Extend `TransactionRow` with `vpa`, `phone_no`, `primary_ref_id`, `remittance_type` (optional).
-- Update the table columns to the unified sequence:
-`Description | Debit | Credit | Balance | Beneficiary | Date | VPA ID | Phone No | Reference ID | Transaction Type | Remittance Type | Source File | Select Transaction`
-(inserts the four new columns between Date and Transaction Type, per the requested placement).
-- Update CSV export headers/rows to match.
+- POI transaction push: add `vpa`, `phone_no`, `primary_ref_id`, `transaction_type` from `colMap`.
+- Raw transaction push: add `vpa`, `phone_no`, `primary_ref_id` from `colMap`.
+- Remove `remittance_type` end-to-end (see change 2b).
 
-### 4. No other call sites need to change
+**2b. Remove `remittance_type` everywhere it was added:**
 
-5. add filters for POI pop-up which are there in any other beneficiary transaction pop-up and also update the filters and add Forex in Type Filter (as transaction type will have that field now)
+- `BeneficiaryTransactionsDialog.tsx`: drop the field from `TransactionRow`, table header/body, CSV headers + row export, and any badge/formatting.
+- `POITransactionsDialog.tsx`: same — drop from `POITransactionRow`, table, CSV.
+- `src/utils/beneficiaryExtraction.ts`: remove `remittance_type` from both extractors (`loadPoiTransactions`, `loadRawTransactionsForOwner`) and from the `POITransactionRow` / `TransactionRow` shape usage.
 
-`SummaryTableViewer`, `ExcelViewer`, `FundTrailDetailsPanel` already pass rows through the extractor utility — they inherit the new fields automatically. Missing columns render as `-`.
+**Final column order (before Source):** `… Date, VPA ID, Phone No, Reference ID, Transaction Type, Source File …`
 
-## Technical notes
+---
 
-- Column widths get retuned to keep the table readable at `min-w-[1200px]` (POI) / `min-w-[1300px]` (non-POI); new cells use `text-xs text-muted-foreground` with `truncate max-w-[110px]` + `title` for overflow.
-- The four new cells render `-` when empty so the layout stays consistent between POI and non-POI dialogs regardless of source file provenance.
-- No backend / edge function changes; purely a UI + parser-projection change driven by additional header lookups.
+### 3. "INTERNATIONAL TXN" special-casing
 
-## Out of scope
+Applies to both the "View Summary" drill-down (`ExcelViewer.handleBeneficiaryClick`) and the top table of Overall Beneficiaries.
 
-- Search/sort on the new columns
-- Any change to raw/POI file generation on the backend
-- Trace transaction modal internals
+Rule: when the clicked beneficiary name (case-insensitive, trimmed) equals `INTERNATIONAL TXN`:
+
+- **Files Present > 1:** unchanged — open POI dialog with `POI_INTERNATIONAL_TXN.xlsx` (existing sanitize/fuzzy lookup).
+- **Files Present == 1 (individual flow):** override the raw-file filter — instead of matching on `beneficiary` column and Alias members, open the raw file and return rows where `transaction_type` (case-insensitive) equals `FOREX`. Ignore the Similar Names column entirely.
+
+Implementation:
+
+- Introduce a helper `loadForexTransactionsForOwner(zipData, ownerKey, hooks)` in `beneficiaryExtraction.ts` that reuses the existing `findRawFile` + cache logic but filters by `transaction_type === 'FOREX'` and skips alias handling.
+- In `ExcelViewer.handleBeneficiaryClick`, in the `else` (single-file) branch, detect `INTERNATIONAL TXN` and call the FOREX loader instead of the existing beneficiary-name filter.
+
+---
+
+### 4. Fund Trail — support `nodeType: "extra"` clicks + INTERNATIONAL TXN override
+
+Location: `src/components/app/FundTrailDetailsPanel.tsx`, function `loadDataForTab`.
+
+Current behaviour: only handles `connectedOwnerCount` (0 / 1 / >1) and always searches by `entityName` in the `beneficiary` column.
+
+New logic (checked in this order):
+
+**A. INTERNATIONAL TXN override** (applies for both `beneficiary` and `extra` node types)
+
+- If `entityName === 'INTERNATIONAL TXN'`:
+  - `connectedOwnerCount > 1` → existing POI flow (`POI_INTERNATIONAL_TXN.xlsx`).
+  - `connectedOwnerCount == 1` → run the FOREX filter (change 3) against that single owner's raw file.
+
+**B. `nodeType === 'extra'` (non-INTERNATIONAL)**
+
+- Ignore `connectedOwnerCount` for routing; always search individual raw file(s) for every owner in `connectedOwners`.
+- Matching rule: case-sensitive `**startsWith(nodeId)**` against the raw file's `beneficiary` column (not exact equality, no alias expansion). Example: `CASH CREDIT` matches `CASH CREDIT BY "THIRUNAVUKKARASU M"`; `ATM DEBIT` matches `ATM DEBIT "ATM CASH"`.
+- Collect matches across all connected owners' raw files, tag each row with its `source_file`, and render in the existing raw transactions tab. If multiple owners, concatenate results.
+
+**C. `nodeType === 'beneficiary'**` — unchanged (POI when >1 owner, raw beneficiary-name filter otherwise), except it still honors the INTERNATIONAL TXN override in A.
+
+Implementation notes:
+
+- Add a `loadRawTransactionsStartsWith(zipData, nodeId, ownerKey, hooks)` helper in `beneficiaryExtraction.ts` (same file lookup, different row predicate: `txBeneficiaryOriginalCase.startsWith(nodeId)`).
+- In `FundTrailDetailsPanel`, add a small orchestrator that iterates `connectedOwners`, aggregates rows, and updates the tab with `kind: "raw"`. Keep the existing tab / cache plumbing.
+
+---
+
+## Technical Summary (files touched)
+
+- `src/utils/beneficiaryExtraction.ts` — remove `remittance_type`; add `loadForexTransactionsForOwner`; add `loadRawTransactionsStartsWith`.
+- `src/components/app/ExcelViewer.tsx` — populate new fields in inline POI + raw extractors; add INTERNATIONAL TXN branch (single-file → FOREX filter).
+- `src/components/app/POITransactionsDialog.tsx` — drop `remittance_type` column/CSV/type.
+- `src/components/app/BeneficiaryTransactionsDialog.tsx` — drop `remittance_type` column/CSV/type.
+- `src/components/app/FundTrailDetailsPanel.tsx` — INTERNATIONAL TXN override, `extra` node startsWith logic across all connected owners.
+
+No backend / DB / edge function changes. Clearly mention the changes made
